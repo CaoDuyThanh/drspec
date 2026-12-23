@@ -38,10 +38,11 @@ def find_similar_functions(
     function_id: str,
     limit: int = 5,
 ) -> list[str]:
-    """Similar function IDs for suggestions (one implementation for every command: `core.dependency_info.find_similar_functions`)."""
+    """Suggestions for `contract get` (CLI and MCP) when the function has no contract: only functions that do have one, so the
+    function asked for is never suggested (one implementation: `core.dependency_info.find_similar_functions`)."""
     from drspec.core.dependency_info import find_similar_functions as shared
 
-    return shared(conn, function_id, limit)
+    return shared(conn, function_id, limit, with_contract=True)
 
 
 def _check_coverage(contract_data: dict) -> dict:

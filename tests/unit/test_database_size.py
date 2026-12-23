@@ -53,11 +53,10 @@ def _build_churned(path, rows: int) -> None:
     connection.close()
 
 
-def _churned(path, rows: int = 4500) -> None:
-    """`path` is a copy of a churned database (see `_build_churned`). 4,500 junk rows is the SMALLEST churn for which every assertion of this
-    file holds (measured: 1,500 / 2,500 / 3,500 rows fail the free-block floor or the shrink ratio of the concurrent-rebuild test; 4,000 failed it once the
-    schema had one more table (`member_references`: every table costs a block of 0.26 MB in both files, ratio 0.73 against 0.7), 4,500 and
-    above pass, six runs in a row; the schema alone is about 2.1 MB, so the junk must be a large part of the file). The churn (three checkpoints of a file, each waiting for the disk) is done
+def _churned(path, rows: int = 8000) -> None:
+    """`path` is a copy of a churned database (see `_build_churned`). The size of the churned file varies from build to build. With 4,500 junk rows it
+    was sometimes 2.8 MB, and the concurrent-rebuild test's file, about 2.0 MB after its write, then missed the 0.7 shrink ratio (about one run in six).
+    With 8,000 it was never below 3.5 MB in 20 builds. The churn (three checkpoints of a file, each waiting for the disk) is done
     once per module and the finished file is copied for each test: a test that compacts it changes its own copy."""
     template = _state.get(("churned", rows))
     if template is None:

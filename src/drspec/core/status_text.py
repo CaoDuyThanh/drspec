@@ -183,12 +183,17 @@ def _parsers(data: Dict[str, Any]) -> List[str]:
     return [f"Parsers: {parsers.get('count', 0)}" + (f" (held down by {held})" if held else "")]
 
 
+def _settings_problem_lines(data: Dict[str, Any]) -> List[str]:
+    """One line per line of `_drspec/config.toml` that does not parse or does not fit its setting (the defaults are used for it)."""
+    return [f"Settings file: {message}" for message in data.get("settings_problems") or []]
+
+
 def short_lines(data: Dict[str, Any]) -> List[str]:
     """The default text of `status`: one line per block that is not empty, the actionable lines among them."""
     lines: List[str] = []
     for block in (
         _verification, _artifacts, _summary, _backlog, _attention, _contracts, _edge_lines, _languages,
-        _partially_parsed, _members, _generated, _documents, _database_line, _parsers,
+        _partially_parsed, _members, _generated, _documents, _database_line, _parsers, _settings_problem_lines,
     ):
         lines.extend(block(data))
     return lines

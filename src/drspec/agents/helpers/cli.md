@@ -11,14 +11,19 @@ drspec <command> --help    # Command-specific help
 drspec <command> <sub> --help  # Subcommand help
 ```
 
-## JSON Output
+## Output Format
 
-Commands print labeled plain text by default. Use `--json` as a **global option** (before the command) for strict, machine-parseable JSON:
+Commands print the **compact** form by default: the shorter of the compact form and the labeled text, the same as the MCP tools. Read the legend once before your first call: `drspec legend` prints how to read a compact result (a `~B` first line; `# key f1 f2` records; `key: value` fields; an absent field is its default; a function id is `File::name#hash`).
+
+For the labeled text, use `--format text`; for strict JSON, `--json` or `--format json`. These are **global options** (before the command):
 ```bash
-drspec --json status         # Correct: global option before command
+drspec legend                          # how to read the compact form (once)
+drspec --format text search foo        # the labeled text
+drspec --json status                   # strict JSON (the same as --format json)
 drspec --json search --status PENDING  # Correct
-drspec status --json         # ERROR: --json must come before the command
+drspec status --json                   # ERROR: --json must come before the command
 ```
+A set `DRSPEC_FORMAT=text|compact|json` in the environment, or `drspec config set output.format text`, changes the default for a person reading the CLI.
 
 ---
 
@@ -214,7 +219,7 @@ drspec deps plot "src/foo.py::process" --depth 2 --direction both
 ## Technical Notes
 
 - DrSpec uses tree-sitter for fast, accurate parsing
-- Supported languages: Python, JavaScript/TypeScript, C++
+- Supported languages: Python, JavaScript/TypeScript, C++, Rust
 - Function hashes detect code changes automatically
 - The `_drspec/` folder contains all persistent data
 - All data is stored in DuckDB database

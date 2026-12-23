@@ -12,11 +12,14 @@ from typing import Any, Dict, List, Optional, Tuple
 import duckdb
 
 from drspec.core.changed_notice import add_changed_notice, take_before
+from drspec.core.cpp_resolver import UNRESOLVED_REASONS
 from drspec.core.partial import parse_problems
+from drspec.core.python_refs import UNRESOLVED_RECEIVER, PythonAccesses, python_accesses, unparsed_note
 
 KINDS = ("read", "write")
-#: `--kind read` is every access that reads (a read, and the read of a read-modify-write); `--kind write` every one that writes.
-_KINDS_OF = {"read": ("read", "readwrite"), "write": ("write", "readwrite")}
+#: `--kind read` is every access that reads (a read, and the read of a read-modify-write); `--kind write` every one that writes (a `del`
+#: of a Python attribute too).
+_KINDS_OF = {"read": ("read", "readwrite"), "write": ("write", "readwrite", "delete")}
 _MAX_UNRESOLVED_FUNCTIONS = 20
 
 
@@ -84,13 +87,26 @@ def _declares_member(conn: duckdb.DuckDBPyConnection, owner: str, member: str) -
 
 
 UNRESOLVED_MODES = ("files", "full", "count")
+#: The reason of an unresolved access that an older index stored without one (its function is read again to get one).
+UNKNOWN_REASON = "unknown (rescan)"
 
 
-def get_refs(conn: duckdb.DuckDBPyConnection, symbol: str, kind: Optional[str] = None, context: int = 0, limit: int = 50, unresolved: str = "full", root: Optional[Path] = None) -> Dict[str, Any]:
+def _by_reason_text(reasons: Any) -> str:
+    """`receiver_auto 12, other 106`: the unresolved accesses counted by reason, in the order of `UNRESOLVED_REASONS` (a stored row with no
+    reason is `unknown (rescan)`, last)."""
+    counts: Dict[str, int] = {}
+    for reason in reasons:
+        counts[reason or UNKNOWN_REASON] = counts.get(reason or UNKNOWN_REASON, 0) + 1
+    order = {name: position for position, name in enumerate((*UNRESOLVED_REASONS, UNRESOLVED_RECEIVER))}
+    return ", ".join(f"{name} {counts[name]}" for name in sorted(counts, key=lambda name: order.get(name, len(order))))
+
+
+def get_refs(conn: duckdb.DuckDBPyConnection, symbol: str, kind: Optional[str] = None, context: int = 0, limit: int = 50, unresolved: str = "full", root: Optional[Path] = None, path_prefix: Optional[str] = None, exclude: Optional[Any] = None) -> Dict[str, Any]:
     """The reads and writes of the member `symbol` names. Raises `ValueError` for a kind that is not `read` or `write`, and for an
     `unresolved` mode that is not `files` (the unresolved accesses grouped by file: their counts), `full` (each unresolved function with
     its lines, up to `limit`) or `count` (only the numbers). The totals and the note are in every mode. With the project's `root`, the
-    answer says when a file it comes from has changed since the last scan."""
+    answer says when a file it comes from has changed since the last scan. `path_prefix` keeps only the accesses in functions of files
+    whose path starts with it (resolved and unresolved alike)."""
     if kind is not None and kind not in KINDS:
         raise ValueError(f"Invalid kind: {kind!r}. Must be one of {list(KINDS)}.")
     if unresolved not in UNRESOLVED_MODES:
@@ -103,7 +119,11 @@ def get_refs(conn: duckdb.DuckDBPyConnection, symbol: str, kind: Optional[str] =
     wanted = _KINDS_OF[kind] if kind else None
     before = take_before(conn) if root is not None else None  # taken before the answer's reads (see changed_notice)
 
+    prefix = (path_prefix or "").lstrip("./") if path_prefix else ""
     clauses, params = ["member = ?"], [member]
+    if prefix:
+        clauses.append("starts_with(file_path, ?)")
+        params.append(prefix)
     if owner is not None:
         clauses.append("(owner_class = ? OR owner_class LIKE ?)")
         params += [owner, "%::" + owner]
@@ -119,31 +139,48 @@ def get_refs(conn: duckdb.DuckDBPyConnection, symbol: str, kind: Optional[str] =
     ).fetchall()
 
     unresolved_clauses, unresolved_params = ["member = ?", "owner_class = ''"], [member]
+    if prefix:
+        unresolved_clauses.append("starts_with(file_path, ?)")
+        unresolved_params.append(prefix)
     if wanted:
         unresolved_clauses.append(f"kind IN ({', '.join('?' for _ in wanted)})")
         unresolved_params += list(wanted)
     unresolved_rows = conn.execute(
-        "SELECT caller_id, file_path, line, site, receiver, kind, written_through FROM member_references WHERE " + " AND ".join(unresolved_clauses)
+        "SELECT caller_id, file_path, line, site, receiver, kind, written_through, reason FROM member_references WHERE " + " AND ".join(unresolved_clauses)
         + " ORDER BY file_path, line, caller_id",
         unresolved_params,
     ).fetchall()
+
+    python_answer: Optional[PythonAccesses] = None
+    if root is not None:  # the Python files, read now (`core/python_refs.py`): their accesses join the C++ ones, before any limit
+        python_answer = python_accesses(conn, root, member, owner=owner, prefix=prefix, kinds=wanted)
+        if python_answer.files_considered:
+            rows = sorted(rows + python_answer.rows, key=lambda row: (row[1], row[3], row[4], row[0], row[2], row[5]))
+            unresolved_rows = sorted(unresolved_rows + python_answer.unresolved_rows, key=lambda row: (row[1], row[2], row[0]))
+
+    if exclude is not None and exclude.active:  # `--exclude-path` / `--no-tests`: dropped before the limit, and counted (core/path_filter.py)
+        kept = [row for row in rows if not exclude(row[3])]
+        kept_unresolved = [row for row in unresolved_rows if not exclude(row[1])]
+        exclude.removed += (len(rows) - len(kept)) + (len(unresolved_rows) - len(kept_unresolved))
+        rows, unresolved_rows = kept, kept_unresolved
 
     shown = rows[:limit]
     callers = sorted({row[0] for row in shown} | {row[0] for row in unresolved_rows})
     info: Dict[str, tuple] = {}
     for start in range(0, len(callers), 400):
         part = callers[start : start + 400]
-        for function_id, name, body, start_line in conn.execute(
-            f"SELECT function_id, function_name, body, start_line FROM artifacts WHERE function_id IN ({', '.join('?' for _ in part)})", part
+        for function_id, name, body, start_line, end_line in conn.execute(
+            f"SELECT function_id, function_name, body, start_line, end_line FROM artifacts WHERE function_id IN ({', '.join('?' for _ in part)})", part
         ).fetchall():
-            info[function_id] = (name, body, start_line)
+            info[function_id] = (name, body, start_line, end_line)
 
     owners: Dict[str, Dict[str, Dict[str, Dict[str, Any]]]] = {}
     for caller_id, owner_class, access_kind, file_path, line, site, through in shown:
-        _stored_name, body, start_line = info.get(caller_id, (None, None, 1))
+        _stored_name, body, start_line, _end_line = info.get(caller_id, (None, None, 1, None))
         name = caller_id.split("::", 1)[-1].rsplit("#", 1)[0]  # the qualified name (Holder::run), as the id spells it
+        span = {"start_line": info[caller_id][2], "end_line": info[caller_id][3]} if caller_id in info else {}  # a function the graph has
         function = owners.setdefault(owner_class, {}).setdefault(file_path, {}).setdefault(
-            caller_id, {"function_id": caller_id, "function_name": name, "accesses": []}
+            caller_id, {"function_id": caller_id, "function_name": name, **span, "accesses": []}
         )
         function["accesses"].append({"kind": access_kind, "line": line, "site": site, **_source_lines(body, start_line, line, context), **_through(through)})
     owner_list = []
@@ -156,13 +193,15 @@ def get_refs(conn: duckdb.DuckDBPyConnection, symbol: str, kind: Optional[str] =
         })
 
     by_function: Dict[str, Dict[str, Any]] = {}
-    for caller_id, file_path, line, site, receiver, access_kind, through in unresolved_rows:
+    for caller_id, file_path, line, site, receiver, access_kind, through, reason in unresolved_rows:
         entry = by_function.setdefault(caller_id, {
             "function_id": caller_id, "function_name": caller_id.split("::", 1)[-1].rsplit("#", 1)[0],
             "file_path": file_path, "lines": [],
         })
-        entry["lines"].append({"line": line, "kind": access_kind, "site": site, "receiver": receiver or "", **_through(through)})
+        entry["lines"].append({"line": line, "kind": access_kind, "site": site, "receiver": receiver or "", "reason": reason or UNKNOWN_REASON, **_through(through)})
     unresolved_out: Dict[str, Any] = {"count": len(unresolved_rows), "functions_total": len(by_function)}
+    if unresolved_rows:
+        unresolved_out["by_reason"] = _by_reason_text(row[-1] for row in unresolved_rows)
     listed = list(by_function.values())
     if unresolved == "full":
         cap = min(limit, _MAX_UNRESOLVED_FUNCTIONS)
@@ -190,6 +229,8 @@ def get_refs(conn: duckdb.DuckDBPyConnection, symbol: str, kind: Optional[str] =
     # The files whose accesses may be missing: the ones that hold a listed access and the ones that define a method of the class
     # (an access inside a function that was read in part may not have been recorded).
     files = {row[3] for row in shown} | {row[1] for row in unresolved_rows}
+    if prefix:
+        files = {path for path in files if path.startswith(prefix)}
     classes = sorted({row[1] for row in shown}) or ([owner] if owner is not None else [])
     if classes:
         marks = ", ".join("?" for _ in classes)
@@ -206,6 +247,8 @@ def get_refs(conn: duckdb.DuckDBPyConnection, symbol: str, kind: Optional[str] =
         "owners": owner_list,
         "unresolved": unresolved,
     }
+    if prefix:
+        result["path_prefix"] = prefix  # the counts above are of the accesses in files under this prefix
     if problems:
         result["parse_problems"] = problems
     if owner is not None and rows:
@@ -236,13 +279,25 @@ def get_refs(conn: duckdb.DuckDBPyConnection, symbol: str, kind: Optional[str] =
                 # two or more classes have accesses of that name and none is redirected to: say what is true of the named class
                 why = f"'{owner}' is not a class the index knows" if declared is None else f"'{owner}' does not declare a member '{member}'"
                 candidates_note = f"{why}; classes with recorded accesses to a member of that name: {', '.join(other)}"
+    searched = "C++ (the scan's records)"
+    if python_answer is not None and python_answer.files_considered:
+        searched += f" and Python ({python_answer.files_considered} file(s), read now)"
     if not rows and not unresolved_rows:
         if declared is True:
-            result["note"] = f"No access to {symbol} is recorded ('{owner}' declares '{member}'; C++ only, a scan records the accesses)."
+            result["note"] = f"No access to {symbol} is recorded ('{owner}' declares '{member}'; searched {searched})."
         elif candidates_note:
             result["note"] = candidates_note
         else:
-            result["note"] = f"No access to a member named '{member}' is recorded (C++ only; a scan records them)."
+            result["note"] = f"No access to a member named '{member}' is recorded (searched {searched})."
     elif not rows:
         result["note"] = f"No resolved access to '{symbol}'; see `unresolved`."
+    if python_answer is not None and python_answer.files_considered:
+        result["python"] = {
+            "files_considered": python_answer.files_considered,
+            "files_without_name": python_answer.files_without_name,
+            "files_parsed": python_answer.files_parsed,
+        }
+        skipped = unparsed_note(python_answer)
+        if skipped:
+            result["python_note"] = skipped
     return add_changed_notice(conn, result, root, files, before=before)

@@ -203,3 +203,94 @@ class TestSourceGetCommand:
         assert result.exit_code == 0
         assert "function_id" in result.stdout.lower()
         assert "filepath::name#hash" in result.stdout.lower()
+
+
+BIG_BODY = "\n".join(f"step{index}()" if 0 < index < 19 else ("def big():" if index == 0 else "return 0") for index in range(20))
+BIG = "src/e.py::big#00000001"
+
+
+class TestTheOptions:
+    """`--lines`, `--max-lines`, `--signature-only`, several ids and `--format compact` (`core/source_view.py`). One id with no option is
+    the whole text, as before (the class above)."""
+
+    @pytest.fixture
+    def big(self, project):
+        _store(project, BIG, "def big():", BIG_BODY, "python", 6, 25, "h1")
+        return BIG
+
+    def test_lines_prints_the_range_numbered_as_in_the_file(self, big):
+        result = runner.invoke(app, ["source", "get", big, "--lines", "8-9"])
+        assert result.exit_code == 0, result.output
+        assert result.output.splitlines() == [big, "Lines 8-9 of 20 (the function is lines 6-25)", "8  step2()", "9  step3()"]
+
+    def test_a_range_outside_the_function_is_an_error_that_names_the_valid_range(self, big):
+        result = runner.invoke(app, ["source", "get", big, "--lines", "30-31"])
+        assert result.exit_code == 1
+        assert "lines 30-31 are outside" in result.output and "lines 6-25" in result.output
+
+    def test_max_lines_keeps_the_head_and_the_tail_with_one_marker(self, big):
+        result = runner.invoke(app, ["source", "get", big, "--max-lines", "10"])
+        assert result.exit_code == 0, result.output
+        lines = result.output.splitlines()
+        assert lines[2] == "6  def big():" and lines[-1] == "25  return 0"
+        assert [line for line in lines if line.startswith("...")] == ["... 10 lines omitted (use --lines to read them) ..."]
+
+    def test_signature_only_is_the_header_block_and_no_body(self, big):
+        result = runner.invoke(app, ["source", "get", big, "--signature-only"])
+        assert result.exit_code == 0, result.output
+        assert "Signature: def big():" in result.output and "End Line: 25" in result.output
+        assert "step" not in result.output
+
+    def test_several_ids_are_answered_in_order_and_an_unknown_one_is_its_own_error(self, big):
+        result = runner.invoke(app, ["source", "get", big, "src/e.py::nope#00000000", big, "--lines", "6"])
+        assert result.exit_code == 1  # (one ID failed)
+        blocks = result.output.split("\n\n")
+        assert blocks[0].startswith(big) and "error:" in blocks[1] and "nope" in blocks[1] and blocks[2].startswith(big)
+
+    def test_json_of_several_ids_is_a_list_under_functions(self, big):
+        result = runner.invoke(app, ["--json", "source", "get", big, "src/e.py::nope#00000000"])
+        data = json.loads(result.output)["data"]
+        assert [entry["function_id"] for entry in data["functions"]] == [big, "src/e.py::nope#00000000"]
+        assert data["functions"][0]["lines"] == "6-25" and "error" in data["functions"][1]
+
+    def test_json_of_one_id_with_a_range_adds_the_view_keys(self, big):
+        data = json.loads(runner.invoke(app, ["--json", "source", "get", big, "--lines", "8-9"]).output)["data"]
+        assert data["lines"] == "8-9" and data["total_lines"] == 20 and data["omitted_lines"] == 0
+        assert data["body"] == "step2()\nstep3()"
+
+    def test_json_of_one_id_with_no_option_keeps_its_keys(self, big):
+        data = json.loads(runner.invoke(app, ["--json", "source", "get", big]).output)["data"]
+        assert "lines" not in data and "total_lines" not in data and "omitted_lines" not in data
+
+    def test_compact_is_the_compact_form_when_it_is_shorter_and_the_text_otherwise(self, big):
+        text = runner.invoke(app, ["source", "get", big, big]).output
+        result = runner.invoke(app, ["source", "get", big, big, "--format", "compact"])
+        assert result.exit_code == 0, result.output
+        assert len(result.output) <= len(text)
+        assert result.output == text or result.output.splitlines()[0] == "~S"
+
+    def test_an_invalid_range_is_refused_before_any_lookup(self, big):
+        result = runner.invoke(app, ["source", "get", big, "--lines", "x-y"])
+        assert result.exit_code == 1 and "--lines is a range" in result.output
+
+
+class TestTheFullOption:
+    """`--full` is the whole body, which the CLI gives without it too (the MCP default cap does not reach the CLI); it does not go with a
+    shape option."""
+
+    BODY = "\n".join(f"step{index}()" if 0 < index < 151 else ("def long():" if index == 0 else "return 0") for index in range(152))
+
+    @pytest.fixture
+    def long(self, project):
+        _store(project, "src/a.py::long", "def long():", self.BODY, "python", 6, 157, "h1")
+        return "src/a.py::long"
+
+    def test_full_gives_the_same_whole_text_as_no_option(self, long):
+        plain = runner.invoke(app, ["source", "get", long])
+        full = runner.invoke(app, ["source", "get", long, "--full"])
+        assert plain.exit_code == 0 and full.exit_code == 0
+        assert full.output == plain.output and "omitted" not in full.output
+
+    def test_full_does_not_go_with_a_shape_option(self, long):
+        result = runner.invoke(app, ["--json", "source", "get", long, "--full", "--lines", "1-2"])
+        assert result.exit_code == 1 and "--full is the whole body" in result.output

@@ -205,13 +205,7 @@ class TestADeletedFileLeavesNothingBehind:
         assert _per_file_keys(connection, "b.py") == set()
         remaining = {name: text for name, text in FILES.items() if name != "b.py"}
         fresh = _published(root, "fresh.db", remaining)
-        def keys(connection):
-            return {
-                key
-                for (key,) in connection.execute(
-                    "SELECT key FROM config WHERE key LIKE 'scan:%' OR key LIKE 'artifact:context:%' OR key LIKE 'provenance:%'"
-                ).fetchall()
-            }
+        keys = lambda c: {k for (k,) in c.execute("SELECT key FROM config WHERE key LIKE 'scan:%' OR key LIKE 'artifact:context:%' OR key LIKE 'provenance:%'").fetchall()}  # noqa: E731
         assert keys(connection) == keys(fresh)
         assert _edges(connection) == _edges(fresh)
         connection.close()

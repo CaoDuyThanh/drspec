@@ -226,12 +226,13 @@ def config_counts(conn: Any) -> Dict[str, int]:
     }
 
 
-def yaml_files_in_project(root: Any) -> int:
-    """How many YAML files the project has (listed with the project's own rules). Used only when PyYAML is missing, to say so once."""
+def yaml_files_in_project(root: Any, settings: Optional[dict] = None) -> int:
+    """How many YAML files the project has (listed with the project's own rules, and the settings the scan uses). Used only when PyYAML
+    is missing, to say so once."""
     from drspec.core.project_files import list_project_files
     from drspec.core.scanner import Scanner
 
-    listing = list_project_files(root, Scanner(), (), None, count_ignored=False)
+    listing = list_project_files(root, Scanner(), (), settings, count_ignored=False)
     return sum(1 for path in listing.files if is_config_path(path))
 
 

@@ -88,3 +88,4 @@ class TestListTemplateFiles:
         (frozen / "agents" / "sub").mkdir()
 
         assert list_template_files() == ["a.md"]
+

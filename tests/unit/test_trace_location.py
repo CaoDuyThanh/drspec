@@ -257,7 +257,7 @@ class TestNoProjectData:
         tracing.bind(tmp_path / "contracts.db")
         tracing.configure("all", 500, 20)
         tracing.emit("request", 1.0, op="execute", file="src/secret.py", pattern="zq", rows=3, kind="/etc/passwd", args=["--ok", "value"])  # pattern-ok: outside-path a value that tracing must not keep, never opened
-        (line,) = [json.loads(entry) for entry in tracing.log_file_for(tmp_path / "contracts.db").read_text().splitlines()]
+        (line,) = [json.loads(text) for text in tracing.log_file_for(tmp_path / "contracts.db").read_text().splitlines()]
         assert line["rows"] == 3 and line["op"] == "execute" and line["dropped_fields"] == 4
         assert not {"file", "pattern", "kind", "args"} & set(line)
 
@@ -266,7 +266,7 @@ class TestNoProjectData:
         tracing.bind(tmp_path / "contracts.db")
         tracing.configure("all", 500, 20)
         tracing.emit("embed", 1.0, kind="chunk", reason="a sentence that quotes src/x.py", status="ok")
-        (line,) = [json.loads(entry) for entry in tracing.log_file_for(tmp_path / "contracts.db").read_text().splitlines()]
+        (line,) = [json.loads(text) for text in tracing.log_file_for(tmp_path / "contracts.db").read_text().splitlines()]
         assert line["kind"] == "chunk" and line["status"] == "ok" and "reason" not in line and line["dropped_fields"] == 1
 
 

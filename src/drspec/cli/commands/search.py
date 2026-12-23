@@ -9,7 +9,7 @@ after the first positional argument.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional
 
 import typer
 
@@ -18,17 +18,18 @@ from drspec.core.embedder import embed_text
 from drspec.core.embedding_backlog import semantic_coverage
 from drspec.core import docs as docs_core
 from drspec.core.changed_notice import add_changed_notice, take_before
+from drspec.core.path_filter import Exclusion, filter_answer, finish_excluded
+from drspec.core.literal_hint import add_literal_hint
+from drspec.core.search_exclusion import count_matches, file_matches, function_matches, semantic_matches
 from drspec.core.index_notice import add_index_notice
 from drspec.core.partial import add_not_indexed, partial_function_ids, skipped_matching_pattern
-from drspec.core.live_search import InvalidPattern, known_languages, live_search, search_scope
+from drspec.core.live_search import InvalidPattern, accepted_languages, known_languages, live_search, live_search_by_function, search_scope
+from drspec.core.search_source import MAX_WITH_SOURCE, add_source
 from drspec.core import usage
 from drspec.core.staleness import stale_paths_checked
 from drspec.db import (
     any_artifact_has_embedding,
     count_search_artifacts,
-    list_search_file_paths,
-    search_artifacts,
-    search_artifacts_semantic,
 )
 from drspec.db.queries import VALID_ARTIFACT_STATUSES, matched_only_by_qualified_name
 from drspec.worker_ipc import WorkerIPCError, get_worker_connection
@@ -105,6 +106,15 @@ def search_command(
         "module-level lines (imports, constants) that no function body contains. Doesn't "
         "combine with -c/-l/--semantic/-v/--status/--confidence.",
     ),
+    by_function: bool = typer.Option(
+        False,
+        "--by-function",
+        help="With --lines: one row per function that has a hit (its id, the hit count and the line numbers), not one row per hit. --limit counts the functions.",
+    ),
+    with_text: bool = typer.Option(False, "--with-text", help="With --by-function: the first hit's line under each row."),
+    with_source: int = typer.Option(
+        0, "--with-source", help="The bodies of the first N function rows (at most 5), shaped as `source get` shows a function by default: the whole body when it is short, else its first and last 30 lines."
+    ),
     after_context: int = typer.Option(
         0, "--after-context", "-A", help="Print NUM lines of trailing context after each live match (grep's -A). Implies --lines.", min=0
     ),
@@ -114,6 +124,10 @@ def search_command(
     context: int = typer.Option(
         0, "--context", "-C", help="Print NUM lines of context on both sides (grep's -C) — -A/-B override just their own side. Implies --lines.", min=0
     ),
+    exclude_path: Optional[List[str]] = typer.Option(
+        None, "--exclude-path", help="Leave out the files at this path prefix (repeatable); a glob with * or ? matches the whole path. Removed from the totals too."
+    ),
+    no_tests: bool = typer.Option(False, "--no-tests", help="Leave out the files the graph treats as test files (the same test as `unused`)."),
 ) -> None:
     """Search functions and document sections, grep-flag-compatible.
 
@@ -193,6 +207,28 @@ def search_command(
             raise typer.Exit(1)
         pattern = ""  # an empty substring matches every function
 
+    if by_function and not wants_lines:
+        output(error_response(ErrorCode.INVALID_INPUT, "--by-function lists the functions of a line search: it needs --lines."), json_output=json_output)
+        raise typer.Exit(1)
+    if by_function and (wants_context or count or files_with_matches or semantic):
+        output(error_response(
+            ErrorCode.INVALID_INPUT,
+            "--by-function has no hit text, so it can't be combined with -A/-B/-C (the context of a hit), -c, -l or --semantic.",
+        ), json_output=json_output)
+        raise typer.Exit(1)
+    if with_source < 0 or with_source > MAX_WITH_SOURCE:
+        output(error_response(ErrorCode.INVALID_INPUT, f"--with-source is a count from 0 to {MAX_WITH_SOURCE}: the most bodies one search shows."), json_output=json_output)
+        raise typer.Exit(1)
+    if with_source and (wants_lines or count or files_with_matches or semantic or by_function or docs_only or undocumented):
+        output(error_response(
+            ErrorCode.INVALID_INPUT,
+            "--with-source shows the bodies of function rows: it can't be combined with --lines, -c, -l, --semantic, --by-function, --docs-only or --undocumented.",
+        ), json_output=json_output)
+        raise typer.Exit(1)
+    if with_text and not by_function:
+        output(error_response(ErrorCode.INVALID_INPUT, "--with-text adds the first hit's line to a --by-function row: it needs --by-function."), json_output=json_output)
+        raise typer.Exit(1)
+
     if wants_lines and (semantic or count or files_with_matches):
         response = error_response(
             ErrorCode.INVALID_INPUT,
@@ -210,7 +246,7 @@ def search_command(
         output(response, json_output=json_output)
         raise typer.Exit(1)
 
-    if include is not None and include not in known_languages():
+    if include is not None and include not in accepted_languages():
         response = error_response(
             ErrorCode.INVALID_INPUT,
             f"Unknown language for --include: {include!r}. Known: {', '.join(sorted(known_languages()))}.",
@@ -293,17 +329,19 @@ def search_command(
     # --include) are about functions.
     with_documents = documents_on and not (code_only or semantic or count or files_with_matches or wants_lines or invert_match or confidence is not None or include)
     before = take_before(conn)  # taken before the answer's reads (see changed_notice)
+    exclusion = Exclusion(conn, exclude_path, no_tests)  # decided file by file, before any limit (core/path_filter.py)
 
     try:
         if semantic:
             query_embedding = embed_text(pattern)
-            matches = search_artifacts_semantic(
+            matches = semantic_matches(
                 conn,
                 query_embedding,
+                exclusion,
+                limit,
                 language=include,
                 path_prefix=path,
                 status=status,
-                limit=limit,
             )
             stale_paths = stale_paths_checked(conn, [m.artifact.file_path for m in matches])
             usage.record_usage(conn, usage.nodes(m.artifact.function_id for m in matches))
@@ -320,6 +358,8 @@ def search_command(
                         "language": m.artifact.language,
                         "status": m.artifact.status,
                         "signature": m.artifact.signature,
+                        "start_line": m.artifact.start_line,
+                        "end_line": m.artifact.end_line,
                         "score": m.score,
                         "possibly_stale": m.artifact.file_path in stale_paths,
                     }
@@ -335,6 +375,11 @@ def search_command(
                     "compute embeddings by default. Run 'drspec scan --embed' first, "
                     "then retry this search."
                 )
+        elif by_function:  # one row per function with a hit, counted as the files are read (`live_search_by_function`)
+            data = add_index_notice(conn, live_search_by_function(
+                conn, pattern, ignore_case=ignore_case, regex=regex, language=include, path_prefix=path,
+                limit=limit, with_text=with_text, exclude=exclusion,
+            ))
         elif wants_lines:
             data = add_index_notice(conn, live_search(
                 conn,
@@ -346,11 +391,13 @@ def search_command(
                 limit=limit,
                 before=effective_before,
                 after=effective_after,
+                exclude=exclusion,
             ))
         elif count:
-            total = count_search_artifacts(
+            total = count_matches(
                 conn,
                 pattern,
+                exclusion,
                 ignore_case=ignore_case,
                 regex=regex,
                 invert_match=invert_match,
@@ -361,9 +408,10 @@ def search_command(
             )
             data = {"pattern": pattern, "count": total, **search_scope(conn, include, path)}
         elif files_with_matches:
-            file_paths = list_search_file_paths(
+            file_paths = file_matches(
                 conn,
                 pattern,
+                exclusion,
                 ignore_case=ignore_case,
                 regex=regex,
                 invert_match=invert_match,
@@ -374,18 +422,8 @@ def search_command(
             )
             data = {"pattern": pattern, "files": file_paths, "file_count": len(file_paths), **search_scope(conn, include, path)}
         else:
-            results = search_artifacts(
-                conn,
-                pattern,
-                ignore_case=ignore_case,
-                regex=regex,
-                invert_match=invert_match,
-                language=include,
-                path_prefix=path,
-                status=status,
-                confidence=confidence,
-                limit=limit,
-            )
+            fetch = dict(ignore_case=ignore_case, regex=regex, invert_match=invert_match, language=include, path_prefix=path, status=status, confidence=confidence)
+            results, kept_total = function_matches(conn, pattern, exclusion, limit, **fetch)  # exclusion before the limit (core/search_exclusion.py)
             stale_paths = stale_paths_checked(conn, [a.file_path for a in results])
             usage.record_usage(conn, usage.nodes(a.function_id for a in results))
             partial_ids = partial_function_ids(conn, {a.file_path for a in results})
@@ -398,18 +436,21 @@ def search_command(
                     "language": a.language,
                     "status": a.status,
                     "signature": a.signature,
+                    "start_line": a.start_line,
+                    "end_line": a.end_line,
                     "possibly_stale": a.file_path in stale_paths,
                     **({"partial": True} if a.function_id in partial_ids else {}),  # kept although its body was read in part
                     **({"matched_in": "qualified_name"} if not invert_match and matched_only_by_qualified_name(a, pattern, ignore_case, regex) else {}),
                 }
                 for a in results
             ]
-            total_functions = len(results)
-            if len(results) >= limit:  # there may be more than were asked for: count them, so that a cut-off is never silent
+            total_functions = len(results) if kept_total is None else kept_total
+            if kept_total is None and len(results) >= limit:  # there may be more than were asked for: count them, so that a cut-off is never silent
                 total_functions = count_search_artifacts(
                     conn, pattern, ignore_case=ignore_case, regex=regex, invert_match=invert_match,
                     language=include, path_prefix=path, status=status, confidence=confidence,
                 )
+            source_note = add_source(conn, matches, with_source, db_path.parent.parent) if with_source else None  # the first N function rows
             if with_documents:
                 matches += docs_core.section_matches(conn, pattern, limit, status, path)
             data = {
@@ -420,6 +461,8 @@ def search_command(
                 "truncated": total_functions > len(results),
                 "matches": matches,
             }
+            if source_note:
+                data["note"] = source_note
             if data["truncated"]:
                 data["note"] = (data["note"] + " " if data.get("note") else "") + (
                     f"Showing {len(results)} of {total_functions} matching functions, best match first; raise --limit to see more."
@@ -427,8 +470,11 @@ def search_command(
             if not invert_match:  # functions the pattern names that a parse error kept out of the index
                 add_not_indexed(conn, data, skipped_matching_pattern(conn, pattern, regex=regex, ignore_case=ignore_case))
 
+        if not semantic:  # a literal that finds nothing, for a pattern that looks like a regex: one line says so (core/literal_hint.py)
+            data = add_literal_hint(data, pattern, regex, invert_match)
         if not wants_lines:  # (a line search reads the files themselves)
             add_changed_notice(conn, data, db_path.parent.parent, [m["file_path"] for m in data.get("matches") or [] if m.get("file_path")] + list(data.get("files") or []), before=before)
+        data = finish_excluded(filter_answer(conn, data, exclude_path, no_tests), exclusion)
         response = success_response(data)
         output(response, json_output=json_output)
 

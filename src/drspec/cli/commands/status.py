@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Optional
 
 import typer
 
-from drspec.cli.output import ErrorCode, error_response, output, success_response
+from drspec.cli.output import ErrorCode, chosen_format, compact_or_text, error_response, explicit_format, output, output_pretty, render_text, success_response
 from drspec.core.backlog import maintenance_backlog, project_folder
 from drspec.core.language_health import language_blocks
 from drspec.core.docs import summary as docs_summary
@@ -40,7 +41,7 @@ def status_command(
         help="List every file that was read only in part (a parse error kept some functions out of the index): the file, the first error line, the skipped functions, the number of partial functions and when it was last read.",
     ),
     limit: int = typer.Option(0, "--limit", min=0, help="With --partial: list at most this many files, the worst first (0: all)."),
-    output_format: str = typer.Option("text", "--format", help="With --partial: 'text' or 'json' (the same as the global --json)."),
+    output_format: Optional[str] = typer.Option(None, "--format", help="`compact` (the shorter of the compact form and the text: the default), `text` or `json` (the same as the global --json)."),
     details: bool = typer.Option(
         False,
         "--details",
@@ -59,7 +60,7 @@ def status_command(
         drspec status --partial    # Every partly parsed file, with the functions it skipped
     """
     cli_ctx = ctx.obj or {}
-    json_output = cli_ctx.get("json_output", False) or output_format.lower() == "json"
+    json_output = cli_ctx.get("json_output", False) or (output_format or "").lower() == "json"
     db_path_override = cli_ctx.get("db_path")
 
     drspec_dir = Path.cwd() / "_drspec"
@@ -204,15 +205,26 @@ def status_command(
 
         from drspec.core.parse_pool import parsers_report
 
+        from drspec.core.settings import problems_of
+
+        if problems_of(db_path):  # only a broken line is shown: the settings file is otherwise silent here
+            data["settings_problems"] = problems_of(db_path)
         parsers = parsers_report(conn)
         if parsers:
             data["parsers"] = parsers
 
-        if json_output or details:
-            output(success_response(data), json_output=json_output)
-        else:  # the default text: the counts, one line per block (`core/status_text.py`)
-            from drspec.core.status_text import short_lines
+        from drspec.core.status_text import short_lines
 
+        form = chosen_format(json_output)
+        if form == "json":
+            output(success_response(data), json_output=json_output)
+        elif form == "compact" and not (details and explicit_format() is None):  # (`details` alone is the labelled text, as the MCP tool gives it)
+            # The compact form, when it is not longer than the text this command prints by default: the counts, or the whole status with --details.
+            own = render_text(success_response(data)) if details else "\n".join(short_lines(data))
+            typer.echo(compact_or_text(success_response(data), own))
+        elif details:
+            output_pretty(success_response(data))
+        else:  # the labelled text: the counts, one line per block (`core/status_text.py`)
             for line in short_lines(data):
                 typer.echo(line)
 

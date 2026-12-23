@@ -82,13 +82,16 @@ Rate your confidence 0-100 based on:
 | Uncertain about edge cases | -10 |
 | No documentation | -10 |
 
-**Score Interpretation:**
-| Range | Meaning | Result Status |
-|-------|---------|---------------|
-| 90-100 | Very confident, clear contract | VERIFIED |
-| 70-89 | Good confidence, contract is solid | VERIFIED |
-| 50-69 | Moderate confidence, needs review | NEEDS_REVIEW |
-| 0-49 | Low confidence, uncertain | NEEDS_REVIEW |
+**Score Interpretation** (the score is saved as the contract's confidence; it does not set the status):
+| Range | Meaning |
+|-------|---------|
+| 90-100 | Very confident, clear contract |
+| 70-89 | Good confidence, contract is solid |
+| 50-69 | Moderate confidence, needs review |
+| 0-49 | Low confidence, uncertain |
+
+**What the status is:** `drspec contract save` always stores the contract as NEEDS_REVIEW, whatever the score. VERIFIED comes only from a
+passing `drspec verify run` on the current contract. A high score does not make a contract VERIFIED.
 
 ## Final Contract Format
 Structure your final contract as JSON:
@@ -189,7 +192,7 @@ Document your reasoning for the audit trail:
 drspec contract save "..." --confidence <score>
 ```
 
-**Status:** Contract saved as <VERIFIED|NEEDS_REVIEW>
+**Status:** Contract saved as NEEDS_REVIEW (confidence <score>); it becomes VERIFIED only when `drspec verify run` passes.
 ```
 
 ## Confidence Calibration
@@ -272,4 +275,4 @@ drspec contract save "..." --confidence <score>
 drspec contract save "src/payments/reconcile.py::reconcile_transactions" --confidence 82
 ```
 
-**Status:** Contract saved as VERIFIED (82 >= 70 threshold)
+**Status:** Contract saved as NEEDS_REVIEW (confidence 82); it becomes VERIFIED only when `drspec verify run` passes.

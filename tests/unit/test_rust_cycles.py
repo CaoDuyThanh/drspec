@@ -104,3 +104,5 @@ class TestGlobCycles:
         _write_crate(other, reversed(list(FILES)))
         _scan("src/d.rs", "src/c.rs", "src/b.rs", "src/a.rs", "src/lib.rs", "Cargo.toml")
         assert _edges(other) == first
+
+

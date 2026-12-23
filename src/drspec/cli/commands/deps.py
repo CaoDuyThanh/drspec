@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional
 
 import typer
 
@@ -12,6 +12,8 @@ from drspec.cli.validators import resolve_or_exit
 from drspec.core import docs as documents
 from drspec.core.docs import documented_in
 from drspec.core.changed_notice import add_changed_notice, take_before
+from drspec.core.path_filter import Exclusion, filter_answer, finish_excluded
+from drspec.core.search_exclusion import unused_candidates
 from drspec.core.index_notice import add_index_notice
 from drspec.core.dependency_info import find_similar_functions, get_dependency_info
 from drspec.core import usage
@@ -19,9 +21,7 @@ from drspec.core.staleness import stale_paths_checked
 from drspec.core.partial import add_callers_caveat, not_found_with_reason
 from drspec.core.unresolved import add_unresolved_callers
 from drspec.db import (
-    count_unused_artifacts,
     get_artifact,
-    list_unused_artifacts,
     only_test_caller_function_ids,
 )
 from drspec.worker_ipc import WorkerIPCError, get_worker_connection
@@ -51,6 +51,13 @@ def get(
         "both",
         "--direction",
         help="Direction: callers, callees, or both",
+    ),
+    exclude_path: Optional[List[str]] = typer.Option(
+        None, "--exclude-path", help="Leave out the files at this path prefix (repeatable); a glob with * or ? matches the whole path. Removed from the totals too."
+    ),
+    no_tests: bool = typer.Option(False, "--no-tests", help="Leave out the files the graph treats as test files (the same test as `unused`)."),
+    context: int = typer.Option(
+        0, "--context", help="Lines of code around each call line (`at`) of a caller or callee, as `search --lines` shows them. Default 0: the line numbers only.", min=0
     ),
 ) -> None:
     """Get dependency information for a function.
@@ -125,7 +132,7 @@ def get(
         ).fetchone()
         has_contract = contract_result is not None
 
-        callees, callers = get_dependency_info(conn, function_id, depth)
+        callees, callers = get_dependency_info(conn, function_id, depth, root=db_path.parent.parent, context=context)
 
         if direction == "callees":
             callers = []
@@ -139,6 +146,8 @@ def get(
         data = {
             "function_id": function_id,
             "file_path": artifact.file_path,
+            "start_line": artifact.start_line,
+            "end_line": artifact.end_line,
             "function_name": artifact.function_name,
             "status": artifact.status,
             "has_contract": has_contract,
@@ -162,6 +171,7 @@ def get(
             data["documented_in"] = documented
         add_index_notice(conn, data)
         add_changed_notice(conn, data, db_path.parent.parent, [artifact.file_path, *(e["file_path"] for e in callees + callers)], before=before)
+        data = filter_answer(conn, data, exclude_path, no_tests)
         response = success_response(data)
         output(response, json_output=json_output)
 
@@ -324,6 +334,10 @@ def unused(
     ctx: typer.Context,
     path: Optional[str] = typer.Option(None, "--path", help="Filter by file path prefix — e.g. exclude a known entry-point directory."),
     limit: int = typer.Option(100, "--limit", help="Maximum results to return.", min=1),
+    exclude_path: Optional[List[str]] = typer.Option(
+        None, "--exclude-path", help="Leave out the files at this path prefix (repeatable); a glob with * or ? matches the whole path. Removed from the totals too."
+    ),
+    no_tests: bool = typer.Option(False, "--no-tests", help="Leave out the files the graph treats as test files (the same test as `unused`)."),
 ) -> None:
     """List functions with no real-code caller/reference anywhere —
     a dead-code *candidate* list, not proof. `only_test_callers` tells
@@ -369,8 +383,8 @@ def unused(
         raise typer.Exit(1)
 
     try:
-        results = list_unused_artifacts(conn, path_prefix=path, limit=limit)
-        total_count = count_unused_artifacts(conn, path_prefix=path)
+        exclusion = Exclusion(conn, exclude_path, no_tests)  # decided file by file, before the limit (core/path_filter.py)
+        results, total_count = unused_candidates(conn, path, exclusion, limit)
         stale_paths = stale_paths_checked(conn, [a.file_path for a in results])
         only_test_called = only_test_caller_function_ids(conn, [a.function_id for a in results])
 
@@ -400,7 +414,7 @@ def unused(
                 for a in results
             ],
         }
-
+        data = finish_excluded(filter_answer(conn, data, exclude_path, no_tests), exclusion)
         response = success_response(data)
         output(response, json_output=json_output)
 

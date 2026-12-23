@@ -883,7 +883,9 @@ class _Loopback:
         self._send({"op": "rollback"})
 
 
-class TestATraceSettingAppliesAtOnce:
+class TestATraceSettingAppliesOnTheWorkersPass:
+    """A setting is written to the settings file; the trace takes it on the worker's next pass (it reads the file then: `read_all_settings`)."""
+
     @pytest.fixture
     def served(self, memdb, tmp_path):
         server = WorkerIPCServer(memdb, tmp_path / "contracts.db", remediate_fn=lambda *a: 0)  # in this process, never started
@@ -891,29 +893,32 @@ class TestATraceSettingAppliesAtOnce:
         tracing.bind(tmp_path / "contracts.db")
         return server
 
-    def test_writing_and_resetting_the_level_takes_effect_without_waiting_for_a_pass(self, served):
+    @staticmethod
+    def _pass(client):
+        """The worker's pass: the trace settings are applied from the settings file as it is now."""
+        from drspec.core.settings import read_all_settings
+
+        tracing.apply_settings_now(read_all_settings(client))
+
+    def test_writing_and_resetting_the_level_takes_effect_on_the_next_pass(self, served):
         from drspec.core.settings import reset_setting
 
         client = _Loopback(served)
         assert tracing.level() == "off"
         set_setting(client, "trace.level", "all")
+        self._pass(client)
         assert tracing.level() == "all"
         set_setting(client, "trace.level", "slow")
         set_setting(client, "trace.slow_ms", 40)
+        self._pass(client)
         assert tracing.level() == "slow" and tracing._slow_ms == 40.0
         reset_setting(client, "trace.level")
+        self._pass(client)
         assert tracing.level() == "off"
 
     def test_other_settings_do_not_touch_the_trace(self, served):
         client = _Loopback(served)
         set_setting(client, "trace.level", "all")
         set_setting(client, "worker.rescan_budget", 3)
+        self._pass(client)
         assert tracing.level() == "all"
-
-    def test_the_reply_to_the_write_already_carries_the_new_level(self, served):
-        reply = served._handle_request(
-            _Session(),
-            {"op": "execute", "sql": "INSERT INTO config (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-             "params": ["setting:trace.level", '"all"']},
-        )
-        assert reply["ok"] and reply["trace"]["level"] == "all"

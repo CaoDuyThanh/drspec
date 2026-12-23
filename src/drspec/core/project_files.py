@@ -2,8 +2,8 @@
 
 Inside a git work tree the list is what git knows about (`git ls-files --cached --others --exclude-standard`, so
 nested and global ignore files count), narrowed by the scanner's own rules (supported suffix, the built-in
-ignore names such as `node_modules`) and by two settings: `scan.ignore` (folders to skip although git tracks
-them) and `scan.include` (folders to read although git ignores them). Outside git, the built-in rules alone apply,
+ignore names such as `node_modules`) and by two settings: `scan.ignore` (patterns of files and folders to skip although git
+tracks them, matched by `core/ignore_patterns.py`) and `scan.include` (folders to read although git ignores them). Outside git, the built-in rules alone apply,
 as they always did. The number of files skipped because of `.gitignore` is reported, so a missing file is not silent.
 """
 
@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
 
+from drspec.core.ignore_patterns import ignored
 from drspec.core.scanner import Scanner
 
 STATE_DIR = "_drspec"
@@ -26,7 +27,7 @@ class ProjectFiles:
     files: List[str] = field(default_factory=list)
     """Project-relative paths (forward slashes) of code and document files, sorted."""
     ignored: Set[str] = field(default_factory=set)
-    """Readable files left out because git ignores them or `scan.ignore` names their folder."""
+    """Readable files left out because git ignores them or `scan.ignore` matches them (or a folder they are in)."""
     skipped_by_gitignore: int = 0
     generated: Dict[str, str] = field(default_factory=dict)
     """Generated folders left out because they carry a marker of a build's output (folder -> kind, for example
@@ -75,6 +76,11 @@ def _git_lines(root: Path, *arguments: str) -> Optional[List[str]]:
 def inside_git(root: Path) -> bool:
     lines = _git_lines(root, "rev-parse", "--is-inside-work-tree")
     return bool(lines) and lines[0].strip() == "true"
+
+
+def is_tracked(root: Path, name: str) -> bool:
+    """Whether git tracks the file `name` (relative to `root`): False outside a repository, or when git does not answer."""
+    return inside_git(root) and bool(_git_lines(root, "ls-files", "--", name))
 
 
 def _raise(error: OSError) -> None:
@@ -192,7 +198,7 @@ def list_project_files(
     scanner = scanner or Scanner()
     settings = settings or {}
     rules = _Rules(scanner, document_suffixes, _config_suffixes(settings))
-    ignore = folders_of(settings.get("scan.ignore"))
+    ignore_value = settings.get("scan.ignore")
     include = folders_of(settings.get("scan.include"))
     result = ProjectFiles()
     generated = _Generated(root, include, result.generated)
@@ -231,7 +237,7 @@ def list_project_files(
     result.skipped_by_gitignore = len(result.ignored)
     for relative in list(found):
         # left out, so a copy indexed before the rule was there is removed with the other ignored files
-        if _under(relative, ignore) or generated.excludes_file(relative):
+        if ignored(relative, ignore_value) or generated.excludes_file(relative):
             found.discard(relative)
             result.ignored.add(relative)
     result.rules = rules

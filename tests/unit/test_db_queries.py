@@ -1439,3 +1439,5 @@ class TestGetEdgeStats:
 
         assert stats["references"]["total"] == 1
         assert stats["calls"]["total"] == 0
+
+

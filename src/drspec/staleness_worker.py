@@ -51,6 +51,7 @@ from drspec.db.connection import get_connection, init_schema
 from drspec.core.facts_version import requeue_for_new_facts
 from drspec.core.parser_version import requeue_outdated_partial_files
 from drspec.core.partial import forget_unknown_files
+from drspec.core.settings_migration import migrate_from_database
 from drspec.db.fk_migration import ensure_fk_layout
 from drspec.db.compaction import FREE_SHARE, MIN_BYTES
 from drspec.db.identity_migration import ensure_identity_layout
@@ -812,6 +813,9 @@ def run_worker(
             ensure_embedding_layout(db_path)
             ensure_fk_layout(db_path)
             ensure_identity_layout(db_path)
+            settings_report = migrate_from_database(Path(db_path))  # the settings rows of the database move to _drspec/config.toml, once
+            if settings_report:
+                print(f"drspec: {settings_report}", file=sys.stderr)  # (a worker's stderr goes to its log)
         except MigrationError as e:
             # Never run on the old layout. Nothing reads this process's stderr,
             # so the reason goes where the next command can show it.

@@ -88,10 +88,6 @@ _DECLARATION_COLUMNS = (
 )
 
 
-def _store_declaration(conn: duckdb.DuckDBPyConnection, f: ScannedFunction, code_hash: str, definition_id: str | None) -> None:
-    store_declarations(conn, [(f, code_hash, definition_id)])
-
-
 def store_declarations(conn: duckdb.DuckDBPyConnection, items: List[Tuple[ScannedFunction, str, str | None]]) -> None:
     """Replace the rows of these declarations (the last of a repeated one wins), a few statements for all of them."""
     rows = {

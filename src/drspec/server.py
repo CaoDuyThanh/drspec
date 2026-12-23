@@ -39,7 +39,7 @@ from drspec.visualization.grapher import (
     render_live_graph_html,
 )
 
-DEFAULT_PORT = 8787
+from drspec.core.viewer_port import DEFAULT_PORT  # noqa: F401 (re-exported: the viewer's port)
 DEFAULT_HOST = "127.0.0.1"
 _VALID_DIRECTIONS = ("callers", "callees", "both")
 

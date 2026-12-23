@@ -206,10 +206,6 @@ _PARAMETER_LIST = re.compile(r"^\s*\(?\s*([A-Za-z_]\w*)\s*\)?\s*$")
 _ENDS_WITH_TAG = re.compile(r"\b(enum|struct|union)\s*$")
 
 
-def _parameters_of(definition_line_params: str) -> List[str]:
-    return [part.strip() for part in definition_line_params.strip("()").split(",") if part.strip()]
-
-
 def identity_macros(text: str, file_path: Optional[str]) -> Set[str]:
     """The function-like macros that give their one argument back, with or without parentheses (`#define LITERAL(name) name`
     and `#define LITERAL(name) (name)`): `LITERAL(Rectangle){ 1, 2 }` is the compound literal `(Rectangle){ 1, 2 }`, and

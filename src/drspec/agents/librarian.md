@@ -278,7 +278,7 @@ Use visualization when investigating dependencies or understanding function beha
 ## Technical Notes
 
 - DrSpec uses tree-sitter for fast, accurate parsing
-- Supported languages: Python, JavaScript/TypeScript, C++
+- Supported languages: Python, JavaScript/TypeScript, C++, Rust
 - Function hashes detect code changes automatically
 - The `_drspec/` folder contains all persistent data
 - Learning history is stored in DuckDB alongside contracts

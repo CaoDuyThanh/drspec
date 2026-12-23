@@ -119,6 +119,8 @@ class ScannedFunction:
     declared_param_types: dict[str, str] = field(default_factory=dict)
     parameter_tokens: list[str] = field(default_factory=list)
     discriminator: str = ""
+    local_names: list[str] = field(default_factory=list)  # Python: the names bound in the function's own scope
+    module_containers: dict = field(default_factory=dict)  # Python: module-level containers and the bare names each holds
 
     @classmethod
     def from_extracted(
@@ -162,6 +164,8 @@ class ScannedFunction:
             declared_param_types=dict(extracted.declared_param_types),
             parameter_tokens=list(extracted.parameter_tokens),
             discriminator=extracted.discriminator,
+            local_names=list(extracted.local_names),
+            module_containers=dict(extracted.module_containers),
         )
 
 

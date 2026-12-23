@@ -13,9 +13,18 @@ import typer
 
 from drspec.cli.output import ErrorCode, error_response, output
 from drspec.db import get_artifact
-from drspec.server import DEFAULT_PORT, run_server
+from drspec.core.viewer_port import DEFAULT_PORT  # (the viewer itself is imported when the command runs: its module imports the HTTP server)
+
+
 from drspec.cli.validators import resolve_or_exit
 from drspec.worker_ipc import WorkerIPCError, get_worker_connection
+
+
+def run_server(*args, **kwargs):
+    """The viewer's run: its module (which imports the HTTP server) is loaded here, when the command runs, not at start-up."""
+    from drspec.server import run_server as serve_forever
+
+    return serve_forever(*args, **kwargs)
 
 
 def serve_command(

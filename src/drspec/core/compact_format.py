@@ -31,7 +31,7 @@ import json
 import re
 from typing import Any, Optional
 
-from drspec.core.index_notice import NOTE as NOTE_TEMPLATE, UNSCANNED_HINT, UNUSED_CAVEAT
+from drspec.core.notice_text import NOTE as NOTE_TEMPLATE, UNSCANNED_HINT, UNUSED_CAVEAT
 
 MARK = "~B"
 JSON_MARK = "~J"
@@ -41,15 +41,23 @@ NOTE_CODE = "~I"
 #: Long texts the tools repeat word for word; a field that holds exactly one of them is written as its code.
 CONSTANTS = {"~1": UNSCANNED_HINT, "~2": UNUSED_CAVEAT}
 #: A field with one of these values is not written; the reader puts it back.
-DEFAULTS = {"status": "PENDING", "possibly_stale": False, "has_contract": False, "only_test_callers": False, "relation": "calls", "confidence": "EXTRACTED"}
+DEFAULTS = {"status": "PENDING", "possibly_stale": False, "has_contract": False, "only_test_callers": False, "relation": "calls", "confidence": "EXTRACTED", "top": False, "leaf": False, "via": "", "at": "", "context": ""}
 SHORT = {"signature": "s", "status": "st", "possibly_stale": "p", "has_contract": "c", "depth": "d", "relation": "r", "confidence": "cf", "function_name": "n", "only_test_callers": "o"}
 LONG = {value: key for key, value in SHORT.items()}
 RECORD_REQUIRED = ("function_id", "file_path")
+
+
+def has_body(record: Any) -> bool:
+    """A function row of `search --with-source` that carries its body: a `function_id`, the body text `source` and the span shown
+    `source_lines`. Any other record with a `source` key (a code site, a document section) is not one and keeps its fields."""
+    return isinstance(record, dict) and "function_id" in record and "source_lines" in record and isinstance(record.get("source"), str)
 BLOCK_KEYS = ["file_path", "start_line", "end_line", "matched_lines", "functions", "context"]
 HIT_KEYS = ["file_path", "line", "text", "function_id"]
 OWNER_KEYS = ["owner_class", "accesses", "files"]
 FILE_KEYS = ["file_path", "functions"]
 FUNCTION_KEYS = ["function_id", "function_name", "accesses"]
+#: A function of a member's owners, when its line span is known (the text view's `lines`, after `function_name`).
+FUNCTION_SPAN_KEYS = ["function_id", "function_name", "lines", "accesses"]
 ACCESS_KEYS = ["kind", "line", "site", "source"]
 ACCESS_EXTRA_KEYS = ("before", "after", "written_through")
 
@@ -59,20 +67,20 @@ def legend() -> str:
     keys = " ".join(f"{short}={long}" for long, short in SHORT.items())
     defaults = " ".join(f"{key}={json.dumps(value)}" for key, value in DEFAULTS.items())
     return (
-        'Output format: `text` is the default; `format: "compact"` is opt-in, about a third fewer characters. A compact result starts with '
-        f"`{MARK}` (or `{JSON_MARK}` and the JSON of the whole result); one without it is text (sent when that is shorter). "
+        'Output format: `compact` (default, about a third fewer characters); `format: "text"` labeled text, `format: "json"` JSON. '
+        f"A compact result starts with `{MARK}` (or `{JSON_MARK}`, then the JSON); one without it is text (sent when shorter). "
         "`key: value` a field (a value starting `{` or `[` is JSON); "
-        f"`note: {NOTE_CODE}` the index note; `~1` searched files not in the graph yet; `~2` `unused` is a candidate list, not proof. "
+        f"`note: {NOTE_CODE}` the index note; `~1` files not in the graph yet; `~2` `unused`: a candidate list. "
         "`# key f1 f2..` function records with those fields; `>dir/` a directory of the files below; ` file` a file; "
-        "`  name#hash<TAB>k=v..` a function. THE FUNCTION ID for `source_get` or `deps_get` is the group's directory and file, `::`, "
+        "`  name#hash<TAB>k=v..` a function. THE FUNCTION ID (`source_get`, `deps_get`): the group's directory and file, `::`, "
         "then `name#hash`: `src/a/b.py::name#hash`. Unwritten fields have their default "
         f"({defaults}; function_name is the name's last part). Keys: {keys}. A signature past {CLIP} characters ends with `{CLIP_MARK}`. "
-        "`^ key` hits: `line<TAB>function<TAB>text` (`=` the row above's function, empty none, `!id` another file's). "
+        "`^ key` hits: `line<TAB>function<TAB>text` (`=` the row above's function, empty none, `!id` another file's, `yaml` a line of a yaml file). "
         "`% key` blocks: `@a-b<TAB>matched lines<TAB>functions`, then lines a..b, `:` matched, `-` context. "
         "`& key` owners: `*Owner<TAB>count`, files, functions, then `line<TAB>kind<TAB>site<TAB>source`. `= key f1 f2..` other records: "
-        "`|cell<TAB>cell` rows (`~` a missing field; `<TAB>f=v` gives every row that value). `{ key` .. `}` holds the lists of a field. "
+        "`|cell<TAB>cell` rows (`~` a missing field; `<TAB>f=v` gives every row that value). `{ key` .. `}` a field's lists. "
         "In a record `!k` means no `k`; `f[a,b]` means rows of three spaces and cells a,b under each record. "
-        "`source_get` is never compacted."
+        "`source_get`: one id: text, capped past 60 lines (`full`); else `~S` records."
     )
 
 
@@ -169,7 +177,9 @@ def _is_blocks(value: Any) -> bool:
 
 def _is_hits(value: Any) -> bool:
     def hit_ok(item: Any) -> bool:
-        if not isinstance(item, dict) or list(item) != HIT_KEYS:
+        if not isinstance(item, dict) or list(item) not in (HIT_KEYS, HIT_KEYS + ["kind"]):
+            return False
+        if "kind" in item and item["kind"] != "yaml":
             return False
         if not (isinstance(item["file_path"], str) and isinstance(item["line"], int) and isinstance(item["text"], str)) or "\n" in item["text"]:
             return False
@@ -186,8 +196,9 @@ def _is_owners(value: Any) -> bool:
         return isinstance(item["line"], int) and all(isinstance(item[key], str) and "\n" not in item[key] for key in ("kind", "site", "source"))
 
     def function_ok(item: Any) -> bool:
-        return isinstance(item, dict) and list(item) == FUNCTION_KEYS and isinstance(item["function_id"], str) and isinstance(item["function_name"], str) \
-            and isinstance(item["accesses"], list) and all(access_ok(access) for access in item["accesses"])
+        return isinstance(item, dict) and list(item) in (FUNCTION_KEYS, FUNCTION_SPAN_KEYS) and isinstance(item["function_id"], str) \
+            and isinstance(item["function_name"], str) and isinstance(item["accesses"], list) and all(access_ok(access) for access in item["accesses"]) \
+            and ("lines" not in item or isinstance(item["lines"], str) and "\t" not in item["lines"])
 
     def file_ok(item: Any) -> bool:
         return isinstance(item, dict) and list(item) == FILE_KEYS and isinstance(item["file_path"], str) and isinstance(item["functions"], list) and all(function_ok(f) for f in item["functions"])
@@ -217,11 +228,41 @@ def _encode(payload: dict, plan: Any) -> str:
     return "\n".join(head + _encode_body(payload, plan, top=True))
 
 
+#: The top-level fields with a default the reader has when they are absent: a flag that is off, an empty list, no path filter. The writer
+#: drops a field whose value is its default here, and the bench's reader view (`scripts/bench_output_format.py`) takes this same table: one
+#: table, read by both, so a field that is not at its default is never dropped. A top-level field not listed here is always written.
+TOP_DEFAULTS = {"semantic": False, "truncated": False, "possibly_stale": False, "kind": "any", "callees": [], "callers": [], "path_filter": None}
+
+
+def is_default_top(key: str, value: Any, payload: dict) -> bool:
+    """A top-level field the reader has without it: its value is the default in `TOP_DEFAULTS` or in `DEFAULTS` (as for a record, e.g.
+    `status: PENDING`), or it is a name or a file that the function id already spells (`function_name` the id's name, `file_path` the id's
+    file). An absent field is its default, as a record's is. Any other value, null or empty included, is written."""
+    if key in TOP_DEFAULTS and _same(value, TOP_DEFAULTS[key]):
+        return True
+    if key in DEFAULTS and _same(value, DEFAULTS[key]):
+        return True
+    function_id, file_path = payload.get("function_id"), payload.get("file_path")
+    if isinstance(function_id, str) and isinstance(file_path, str) and function_id.startswith(file_path + "::"):
+        if key == "function_name" and value == name_of(function_id[len(file_path) + 2 :]):
+            return True
+        if key == "file_path":
+            return True
+    return False
+
+
+def _unwritten_top(key: str, value: Any, payload: dict) -> bool:
+    """The writer's rule for a top-level field: the shared one, `is_default_top` (a test may replace this to break the writer)."""
+    return is_default_top(key, value, payload)
+
+
 def _encode_body(payload: dict, plan: Any, top: bool = False) -> list:
     body: list = []
     for key, value in payload.items():
         if not isinstance(key, str) or ": " in key or "\n" in key or "\t" in key or key[:1] in "#%>^&~ =|{}":
             raise NotEncodable
+        if top and _unwritten_top(key, value, payload):
+            continue  # (the reader has it already: see `_unwritten_top`)
         if _is_records(value):
             body += _encode_records(key, value, plan)
         elif _is_blocks(value):
@@ -258,11 +299,16 @@ def _fields_of(rows: list, ordered: bool = True) -> list:
     list)."""
     fields: list = []
     for row in rows:
+        before = None  # a field a row has that is new to the list goes right after the field before it in that row (a row that leaves a field out keeps the order of the others)
         for name in row:
             if not isinstance(name, str) or not name or any(mark in name for mark in " \t\n[],=!"):
                 raise NotEncodable
             if name not in fields:
-                fields.append(name)
+                if ordered and before is not None:  # (a table's rows are read back by the field list, so its fields keep first appearance)
+                    fields.insert(fields.index(before) + 1, name)
+                else:
+                    fields.append(name)
+            before = name
     if ordered and any([name for name in fields if name in row] != list(row) for row in rows):
         raise NotEncodable
     return fields
@@ -364,12 +410,20 @@ def _child_field(records: list, fields: list) -> Optional[tuple]:
     return None
 
 
+def _line_numbers(value: Any) -> str:
+    """A `lines` field: a list of line numbers as `11,14,40` (a span such as `99-610` is a string and is written as it is)."""
+    if isinstance(value, list) and all(type(number) is int for number in value):
+        return ",".join(str(number) for number in value)
+    return _write(value)
+
+
 def _encode_records(key: str, records: list, plan: Any) -> list:
-    fields = _fields_of(records)
+    body_mode = any(has_body(record) for record in records) and all(has_body(record) or ("source" not in record and "source_lines" not in record) for record in records)
+    fields = [field for field in _fields_of(records) if field != "more_lines" and not (body_mode and field in ("source", "source_lines"))]  # (`more_lines` is written after `lines`: `lines=1,2,...,20,+25`; a body is below)
     child = _child_field(records, fields)
     constants = _constant_columns(records, fields, (*RECORD_REQUIRED, "function_name", child[0] if child else ""))
-    tokens = [f"{field}[{','.join(child[1])}]" if child and field == child[0] else field for field in fields]
     absent_ok = set(DEFAULTS) | {"function_name"}
+    written: set = set()  # the fields a record writes a cell for: the header names these, and the constants, and the id and file (no field that nothing writes)
 
     def emit(file_path: str, group: list) -> list:
         lines = []
@@ -383,19 +437,35 @@ def _encode_records(key: str, records: list, plan: Any) -> list:
                 if field not in record:
                     if field in absent_ok:
                         cells.append("!" + SHORT.get(field, field))
+                        written.add(field)
                     continue
                 value = record[field]
                 if field == "function_name" and value == name_of(tail):
                     continue
                 if field in DEFAULTS and value == DEFAULTS[field] and type(value) is type(DEFAULTS[field]):
                     continue
-                cells.append(f"{SHORT.get(field, field)}={_write(value)}")
+                if field == "lines":  # a function's line numbers, and `+N` after them when N more hits were counted and not shown
+                    cells.append(f"lines={_line_numbers(value)}" + (f",+{record['more_lines']}" if "more_lines" in record else ""))
+                else:
+                    cells.append(f"{SHORT.get(field, field)}={_write(value)}")
+                written.add(field)
+            body = record["source"].split("\n") if body_mode and has_body(record) else None
+            if body is not None:  # the body follows its record, `body=N` lines of it (`source_get`'s record convention: a line that looks like a record cannot break the table)
+                cells += [f"shown={record['source_lines']}", f"body={len(body)}"]
             lines.append("  " + "\t".join(cells))
             if child:
                 lines += ["   " + "\t".join(_cell(row[name_]) for name_ in child[1]) for row in record[child[0]]]
+            if body is not None:
+                lines += body
         return lines
 
-    return [f"# {key} " + " ".join(tokens) + _cells_of(constants)] + _group_lines(groups(records), plan, emit)
+    grouped = _group_lines(groups(records), plan, emit)  # (the rows first: they say which fields are written)
+    names = [
+        f"{field}[{','.join(child[1])}]" if child and field == child[0] else field
+        for field in fields
+        if field in written or field in constants or field in RECORD_REQUIRED or (child and field == child[0])
+    ]
+    return [f"# {key} " + " ".join(names) + _cells_of(constants)] + grouped
 
 
 def _reference(function_id: Optional[str], file_path: str, plan: Any) -> str:
@@ -449,6 +519,9 @@ def _encode_hits(key: str, hits: list, plan: Any) -> list:
                 last_directory = directory
             lines.append(" " + file)
             last_file, last_reference = file_path, ""
+        if hit.get("kind") == "yaml":  # a line of a yaml config file: no function (`yaml` in the function column)
+            lines.append(f"{hit['line']}\tyaml\t{hit['text']}")
+            continue
         reference = _reference(hit["function_id"], file_path, plan)
         lines.append(f"{hit['line']}\t{'=' if reference and reference == last_reference else reference}\t{hit['text']}")
         if reference:
@@ -478,6 +551,8 @@ def _encode_owners(key: str, owners: list, plan: Any) -> list:
                 cells = [plan.name(tail[0]) + ("#" + tail[1] if len(tail) == 2 else "")]
                 if function["function_name"] != derived:
                     cells.append(f"n={_write(function['function_name'])}")
+                if "lines" in function:
+                    cells.append(f"lines={function['lines']}")
                 lines.append("  " + "\t".join(cells))
                 for access in function["accesses"]:
                     row = [str(access["line"]), access["kind"], access["site"], access["source"]]

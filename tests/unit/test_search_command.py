@@ -294,7 +294,7 @@ class TestSearchLines:
 
         assert result.exit_code == 0
         assert "  a.py:1:LIMIT = 5\n" in result.output
-        assert "  a.py:5:    return LIMIT  [in %s]" % fid("a.py", "foo") in result.output
+        assert "  a.py:5:return LIMIT  [in %s]" % fid("a.py", "foo") in result.output  # the line's indent is not shown (its number is)
 
 
 class TestSearchContext:
@@ -353,3 +353,11 @@ class TestSearchContext:
             result, response = _search("foo", "-A", "1", *flags)
             assert result.exit_code == 1
             assert response["error"]["code"] == "INVALID_INPUT"
+
+
+class TestYamlHitsInTheText:
+    def test_a_yaml_hit_is_labelled_yaml_and_has_no_function(self, capsys):
+        from drspec.cli.output import _render_hit_list
+
+        _render_hit_list("Hits", [{"file_path": "config/app.yaml", "line": 3, "text": "    max_load: 7", "function_id": None, "kind": "yaml"}], 0)
+        assert capsys.readouterr().out.splitlines()[1] == "  config/app.yaml:3:    max_load: 7  [yaml]"

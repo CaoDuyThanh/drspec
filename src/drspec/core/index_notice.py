@@ -14,18 +14,8 @@ from drspec.core.identity import split_function_id
 from drspec.core.staleness import queue_files_for_rescan
 from drspec.db.queries import index_completeness, list_scanned_file_paths
 
-NOTE = "Index incomplete: {pending} of {total} files are not scanned yet; results may be missing. Run 'drspec scan <path>' to scan now."
-#: What a line search says about the files it read that are not in the graph yet (`unscanned_files.hint`).
-UNSCANNED_HINT = "Searched, but not in the graph yet, so hits in them are unlabelled. Run 'drspec scan' to add them."
-#: What the MCP tool `unused` says about its list (`caveat`).
-UNUSED_CAVEAT = (
-    "Includes both functions with no caller/reference at all, and ones whose "
-    "*only* caller/reference is itself a test (design.md §23 — see "
-    "'only_test_callers' per function) — a dead-code candidate list, not proof "
-    "either way. CLI entry points and anything reflection/framework-invoked are "
-    "not excluded automatically (only dunder/magic methods are); use path_prefix "
-    "to exclude a known entry-point directory."
-)
+from drspec.core.notice_text import NOTE, UNSCANNED_HINT, UNUSED_CAVEAT  # noqa: F401 (the sentences live in notice_text; re-exported here)
+
 
 
 def add_index_notice(conn: Any, data: dict) -> dict:

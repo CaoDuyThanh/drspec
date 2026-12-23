@@ -33,6 +33,7 @@ pointers, virtual dispatch, typedefs and `using` aliases, and templates instanti
 from __future__ import annotations
 
 import posixpath
+import re
 from dataclasses import dataclass, field
 from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 
@@ -291,10 +292,51 @@ class MemberAccess:
     written_through: str = ""
 
 
+#: Why a member access is left unresolved (`ResolvedMember.reason`): a closed set, shown by `refs get`. `other` when the code does not
+#: say which of the others it is: the resolver never guesses a reason.
+UNRESOLVED_REASONS = (
+    "receiver_auto",  # the receiver is declared `auto` or `decltype(...)`
+    "receiver_from_call_unknown",  # the receiver is a call whose callee is unknown, overloaded, or returns auto or a template parameter
+    "receiver_template_dependent",  # the receiver's type is a template parameter (`T& t`)
+    "receiver_not_local",  # no local, parameter or member of the enclosing class declares this name: a file-scope variable, a macro, or a declaration the scan did not read
+    "member_not_in_owner",  # the owner type is known and declares no such member, not even through its bases
+    "other",
+)
+
+
+def _bare_type(written: str) -> str:
+    """The type a declaration names, without its references, pointers and qualifiers (`const auto&` is `auto`)."""
+    return re.sub(r"\b(const|volatile)\b|[&*\s]", "", written)
+
+
+def _receiver_reason(receiver: str, declared: Dict[str, str], caller_class: Optional[str], find_member: Callable[..., Optional[str]]) -> str:
+    """Why the type of `receiver` could not be worked out (one of `UNRESOLVED_REASONS` but `member_not_in_owner`): a call, a declared
+    `auto` or `decltype`, a template parameter, or a name nothing declares; everything else is `other`."""
+    if "(" in receiver:
+        return "receiver_from_call_unknown"
+    if not re.fullmatch(r"[A-Za-z_]\w*", receiver):  # a chain (`a.b`) or an expression: the resolver does not follow it
+        return "other"
+    if receiver in declared:
+        if declared[receiver].startswith("="):  # `auto x = <expression>`: the type is the expression's; a call's is the callee's
+            return "receiver_from_call_unknown" if "(" in declared[receiver] else "other"
+        if declared[receiver].startswith("@"):  # `for (auto& x : <container>)`: an element of a container the resolver does not know
+            return "other"
+        written = _bare_type(declared[receiver])
+        if written == "auto" or written.startswith("decltype"):
+            return "receiver_auto"
+        if _is_template_parameter(written):
+            return "receiver_template_dependent"
+        return "other"  # declared with a type that the project does not resolve (ambiguous, unknown, an alias)
+    if caller_class and find_member(caller_class, receiver) is not None:
+        return "other"  # a member of the enclosing class whose type is not known
+    return "receiver_not_local"
+
+
 @dataclass(frozen=True)
 class ResolvedMember:
     """A member access with its class: `owner_class` is the class that declares the member (a base's when it is inherited), or
-    `""` when the receiver's type is not known (the access is unresolved; `receiver` is what it was taken from)."""
+    `""` when the receiver's type is not known (the access is unresolved; `receiver` is what it was taken from). `reason` says why it is
+    unresolved (`UNRESOLVED_REASONS`), `""` when it is resolved."""
 
     owner_class: str
     member: str
@@ -303,6 +345,7 @@ class ResolvedMember:
     site: str
     receiver: str = ""
     written_through: str = ""
+    reason: str = ""
 
 
 def resolve_cpp_calls(
@@ -558,6 +601,8 @@ def resolve_cpp_calls(
                 return evaluate(written[1:], depth + 1)
             if written.startswith("@"):
                 return element_of(evaluate(written[1:], depth + 1))
+            if written == "auto":  # a parameter declared `auto`: its type is not known, and it is not a library type either
+                return None
             return declared_type(written, scopes, {})
         if name == "this":
             return TypeRef(caller_class) if caller_class else None
@@ -566,6 +611,29 @@ def resolve_cpp_calls(
             if field_found is not None:
                 owner, written_type, found_bindings = field_found
                 return declared_type(written_type, class_scopes(owner), found_bindings)
+        return None
+
+    def return_type_of(key: str) -> Optional[TypeRef]:
+        """The type a function of the project declares it returns (a declaration is enough: its definition may be elsewhere). `auto`
+        says nothing of the type, so it is unknown, as a template parameter is."""
+        written = index.returns[key]
+        if parse_type(pointee(written))[0] == "auto":
+            return None
+        owner_scope = key.rsplit("::", 1)[0] if "::" in key else ""
+        return declared_type(written, class_scopes(owner_scope) if owner_scope else [""], {})
+
+    def declaring_with_return(class_name: str, name: str, depth: int = 0, visited: Optional[Set[str]] = None) -> Optional[str]:
+        """The class (this one, else the first base) that declares a function `name` with a return type, defined or not."""
+        visited = visited if visited is not None else set()
+        if class_name in visited or depth > _MAX_DEPTH:
+            return None
+        visited.add(class_name)
+        if _join(class_name, name) in index.returns:
+            return class_name
+        for base in bases_of(class_name):
+            result = declaring_with_return(base, name, depth + 1, visited)
+            if result is not None:
+                return result
         return None
 
     def result_of_function(name: str) -> Optional[TypeRef]:
@@ -579,20 +647,31 @@ def resolve_cpp_calls(
             if len(qualified) != 1:
                 return None
             written = index.returns.get(next(iter(qualified)))
-            if written is None:
+            if written is None or parse_type(pointee(written))[0] == "auto":
                 return None
             owner_scopes = _scopes(found[0][0])
             return declared_type(written, owner_scopes, {})
+        # Declared only (no definition in the project): the innermost scope of the caller that declares it, a member of this
+        # class included. One declaration of a name is one function: an overload has no return type recorded, so it stays unknown.
+        declared_key = next((_join(scope, name) for scope in scopes if _join(scope, name) in index.returns), None)
+        if declared_key is not None:
+            return return_type_of(declared_key)
         constructed = known_class(name, scopes)
         return TypeRef(constructed) if constructed else None
 
     def result_of_method(owner: TypeRef, name: str) -> Optional[TypeRef]:
         found = find_methods(owner.name, name)
-        if found is None:
-            return None
+        if found is None:  # declared in the class (or a base) but not defined in the project: its declaration names the return type
+            declaring = declaring_with_return(owner.name, name)
+            if declaring is None:
+                return None
+            written = index.returns[_join(declaring, name)]
+            if parse_type(pointee(written))[0] == "auto":
+                return None
+            return declared_type(written, class_scopes(declaring), bindings_for(declaring, owner))
         declaring, _ids = found
         written = index.returns.get(_join(declaring, name))
-        if written is None:
+        if written is None or parse_type(pointee(written))[0] == "auto":
             return None
         return declared_type(written, class_scopes(declaring), bindings_for(declaring, owner))
 
@@ -736,13 +815,14 @@ def _resolve_members(
             continue
         owner = evaluate(access.receiver) if access.receiver else None
         if owner is None:
-            found.append(ResolvedMember("", access.member, access.kind, access.line, access.text, access.receiver, access.written_through))
+            reason = _receiver_reason(access.receiver or "", declared_types, caller_class, find_member)
+            found.append(ResolvedMember("", access.member, access.kind, access.line, access.text, access.receiver, access.written_through, reason))
             continue
         if owner.external or not is_project_class(owner.name):
             continue  # a member of a type the project does not define (a library's, a standard container)
         declaring = find_member(owner.name, access.member)
         if declaring is None:
-            found.append(ResolvedMember("", access.member, access.kind, access.line, access.text, access.receiver, access.written_through))
+            found.append(ResolvedMember("", access.member, access.kind, access.line, access.text, access.receiver, access.written_through, "member_not_in_owner"))
         else:
             found.append(ResolvedMember(declaring, access.member, kind_of(access), access.line, access.text, "", access.written_through))
     return found

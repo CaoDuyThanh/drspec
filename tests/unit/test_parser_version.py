@@ -161,18 +161,8 @@ class TestReadAgain:
     def test_a_second_scan_and_a_second_start_queue_nothing_and_an_edit_reads_only_that_file(self, project, conn):
         self._reread(project, conn)
         assert parser_version.requeue_outdated_partial_files(conn) == 0 and list_staleness_queue(conn) == []
-        def spec():
-            return {
-                "scan_id": scan_service.new_scan_id(),
-                "targets": [],
-                "recursive": True,
-                "full": False,
-                "deep": False,
-                "embed": False,
-                "code_only": False,
-                "docs_only": False,
-                "wait": True,
-            }
+        spec = lambda: {"scan_id": scan_service.new_scan_id(), "targets": [], "recursive": True, "full": False, "deep": False, "embed": False,  # noqa: E731
+                        "code_only": False, "docs_only": False, "wait": True}
         db_path = project / "_drspec" / "contracts.db"
         assert scan_service.start_scan(conn, db_path, spec())["queued"] == 0 and list_staleness_queue(conn) == []
         (project / "clean.py").write_text(CLEAN + "\n\ndef more():\n    return 2\n")

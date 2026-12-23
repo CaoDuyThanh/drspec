@@ -174,52 +174,6 @@ def prompt_ide_selection(project_dir: Path) -> list[str]:
     )
 
 
-def prompt_codex_location() -> str:
-    """Prompt user for Codex installation location.
-
-    Returns:
-        "global" for ~/.codex/prompts/ or "project" for .codex/prompts/.
-    """
-    if not is_interactive():
-        return "project"
-
-    return prompt_choice(
-        "Where should Codex prompts be installed?",
-        [
-            ("Project folder (.codex/prompts/)", "project"),
-            ("Global (~/.codex/prompts/)", "global"),
-        ],
-        default="project",
-    )
-
-
-def prompt_confidence_threshold(current: int = 70) -> int:
-    """Prompt user for confidence threshold.
-
-    Args:
-        current: Current/default threshold value.
-
-    Returns:
-        Selected threshold value (0-100).
-    """
-    if not is_interactive():
-        return current
-
-    while True:
-        response = input(f"Confidence threshold for VERIFIED status (0-100) [{current}]: ").strip()
-
-        if not response:
-            return current
-
-        try:
-            value = int(response)
-            if 0 <= value <= 100:
-                return value
-            print("Value must be between 0 and 100.")
-        except ValueError:
-            print("Invalid input. Enter a number.")
-
-
 # Order determines search priority when multiple markers are present.
 PROJECT_ROOT_MARKERS = [
     ".git",

@@ -16,6 +16,7 @@ from drspec.parsers.models import (
     RawCall,
     RawModuleImport,
     RawNameImport,
+    RawSymbolRead,
 )
 
 
@@ -95,6 +96,10 @@ class JavaScriptParser:
             seen[(func.qualified_name, tuple(func.parameter_tokens))] = func
 
         result.functions = list(seen.values())
+        containers = self._module_containers(tree.root_node)
+        if containers:  # a function reads the module's containers by name: each function carries them (see `_module_containers`)
+            for func in result.functions:
+                func.module_containers = dict(containers)
 
         # A separate pass over the whole tree, not scoped to any one function.
         self._extract_imports(tree.root_node, result.name_imports, result.module_imports)
@@ -204,6 +209,7 @@ class JavaScriptParser:
         end_line = node.end_point[0] + 1
 
         return ExtractedFunction(
+            **self._scope_kwargs(node, source_code),
             name=name,
             qualified_name=qualified_name,
             signature=signature,
@@ -265,6 +271,7 @@ class JavaScriptParser:
                 end_line = node.end_point[0] + 1
 
                 func = ExtractedFunction(
+                    **self._scope_kwargs(value_node, source_code),
                     name=name,
                     qualified_name=qualified_name,
                     signature=signature,
@@ -365,6 +372,7 @@ class JavaScriptParser:
         end_line = node.end_point[0] + 1
 
         return ExtractedFunction(
+            **self._scope_kwargs(node, source_code),
             name=name,
             qualified_name=qualified_name,
             signature=signature,
@@ -414,6 +422,7 @@ class JavaScriptParser:
         end_line = node.end_point[0] + 1
 
         func = ExtractedFunction(
+            **self._scope_kwargs(arrow_node, source_code),
             name=name,
             qualified_name=qualified_name,
             signature=signature,
@@ -452,6 +461,9 @@ class JavaScriptParser:
                 if func:
                     func.decorators.append("export")
                     functions.append(func)
+                    body = self._get_child_by_type(child, "statement_block")
+                    if body:  # a function declared inside an exported function is a function of its own, as in _extract_functions
+                        self._extract_functions(body, source_code, functions, func.qualified_name)
 
             elif child.type in _CLASS_NODES:
                 self._extract_class(child, source_code, functions)
@@ -544,6 +556,167 @@ class JavaScriptParser:
         "method_definition",
     )
 
+    # A function that starts a scope of its own (a nested function, a method, a class, a type): its names and reads are its own.
+    _OWN_SCOPE_TYPES = frozenset({
+        "function_declaration", "generator_function_declaration", "method_definition", "class_declaration",
+        "abstract_class_declaration", "class", "interface_declaration", "type_alias_declaration", "enum_declaration",
+    })
+    _JSX_ELEMENTS = frozenset({"jsx_opening_element", "jsx_self_closing_element", "jsx_closing_element"})
+
+    def _scope_kwargs(self, scope_node: Node, source_code: str) -> dict:
+        """`local_names` and `symbol_reads` of the function `scope_node` (a function node, not a call or a whole file).
+
+        The names a function binds: its parameters, its locals, loop and catch variables, destructured names; a callback written
+        in it binds its own parameters for the whole function (over-hiding a name is a missing edge, never a wrong one). A
+        function declared inside it is not a local: it is a function of its own. The reads: each bare name it uses as a value,
+        not a call's callee, a member's property, an object key, a JSX element name, or a type."""
+        names: list[str] = []
+        reads: list[RawSymbolRead] = []
+        self._scan_function_parts(scope_node, source_code, names, reads)
+        return {"local_names": list(dict.fromkeys(names)), "symbol_reads": reads}
+
+    def _scan_function_parts(self, node: Node, source_code: str, names: list[str], reads: list[RawSymbolRead]) -> None:
+        for index, child in enumerate(node.children):
+            field = node.field_name_for_child(index)
+            if field == "name":
+                continue  # the function's own name (or a callback's): not a read, and bound by the function that holds it
+            if field == "parameters" or child.type == "formal_parameters":
+                for param in child.named_children:
+                    self._bind_name(param, source_code, names, reads)
+            elif field == "parameter":  # `x => x`
+                self._bind_name(child, source_code, names, reads)
+            elif field == "body":
+                self._scan_scope(child, source_code, names, reads)
+
+    def _scan_scope(self, node: Node, source_code: str, names: list[str], reads: list[RawSymbolRead]) -> None:
+        kind = node.type
+        if kind in self._OWN_SCOPE_TYPES or kind.startswith("type_"):
+            return
+        if kind == "identifier":
+            if not self._is_callee_or_element_name(node):
+                text = node.text.decode("utf8")
+                reads.append(RawSymbolRead(name=text, text=text))
+            return
+        if kind == "shorthand_property_identifier":  # `{ f }` in an object literal: the value f
+            text = node.text.decode("utf8")
+            reads.append(RawSymbolRead(name=text, text=text))
+            return
+        if kind == "variable_declarator":
+            name_node = node.child_by_field_name("name")
+            value = node.child_by_field_name("value")
+            if value is not None and value.type in _FUNCTION_VALUES:
+                return  # `const f = () => ...`: a function of its own, not a local
+            if name_node is not None:
+                self._bind_name(name_node, source_code, names, reads)
+            if value is not None:
+                self._scan_scope(value, source_code, names, reads)
+            return
+        if kind == "for_in_statement":  # `for (const x of xs)`: x is a local of the function
+            left = node.child_by_field_name("left")
+            for index, child in enumerate(node.children):
+                if left is not None and child.id == left.id:
+                    self._bind_name(left, source_code, names, reads)
+                else:
+                    self._scan_scope(child, source_code, names, reads)
+            return
+        if kind == "catch_clause":
+            param = node.child_by_field_name("parameter")
+            if param is not None:
+                self._bind_name(param, source_code, names, reads)
+            body = node.child_by_field_name("body")
+            if body is not None:
+                self._scan_scope(body, source_code, names, reads)
+            return
+        if kind in _FUNCTION_VALUES or kind == "generator_function":  # a callback or a function expression written here
+            self._scan_function_parts(node, source_code, names, reads)
+            return
+        for child in node.children:
+            self._scan_scope(child, source_code, names, reads)
+
+    def _bind_name(self, node: Node, source_code: str, names: list[str], reads: list[RawSymbolRead]) -> None:
+        """A binding position: the names it declares; a default value in it is read."""
+        kind = node.type
+        if kind in ("identifier", "shorthand_property_identifier_pattern"):
+            names.append(node.text.decode("utf8"))
+        elif kind in ("assignment_pattern", "object_assignment_pattern"):
+            left = node.child_by_field_name("left")
+            if left is not None:
+                self._bind_name(left, source_code, names, reads)
+            right = node.child_by_field_name("right")
+            if right is not None:
+                self._scan_scope(right, source_code, names, reads)
+        elif kind == "pair_pattern":  # `{ key: target }`: the key is a property, the target is bound
+            target = node.child_by_field_name("value")
+            if target is not None:
+                self._bind_name(target, source_code, names, reads)
+        elif kind in ("required_parameter", "optional_parameter"):  # TypeScript: the pattern is bound, the type is not a read
+            pattern = node.child_by_field_name("pattern")
+            if pattern is not None:
+                self._bind_name(pattern, source_code, names, reads)
+            value = node.child_by_field_name("value")
+            if value is not None:
+                self._scan_scope(value, source_code, names, reads)
+        elif kind in ("object_pattern", "array_pattern", "rest_pattern"):
+            for child in node.named_children:
+                self._bind_name(child, source_code, names, reads)
+
+    def _is_callee_or_element_name(self, node: Node) -> bool:
+        """A name that is not a value read: the callee of a call (its call is recorded as a call), the constructor of `new`, the
+        name of a JSX element (a component, recorded as a call too)."""
+        parent = node.parent
+        if parent is None:
+            return False
+        if parent.type == "call_expression" and self._is_field(parent, "function", node):
+            return True
+        if parent.type == "new_expression" and self._is_field(parent, "constructor", node):
+            return True
+        return parent.type in self._JSX_ELEMENTS and self._is_field(parent, "name", node)
+
+    @staticmethod
+    def _is_field(parent: Node, field: str, node: Node) -> bool:
+        child = parent.child_by_field_name(field)
+        return child is not None and child.id == node.id
+
+    def _module_containers(self, root: Node) -> dict[str, list[str]]:
+        """The module-level arrays and object literals that hold names of functions or values, by their own name: `const STEPS =
+        [a, b]`, `const TABLE = { c: stepC, p: prop }` (also `export const`). A function that reads `TABLE` reads the names it holds
+        (see `reference_resolver.resolve_function_values`)."""
+        containers: dict[str, list[str]] = {}
+        for statement in root.children:
+            declaration = statement
+            if statement.type == "export_statement":
+                declaration = next((c for c in statement.children if c.type in ("lexical_declaration", "variable_declaration")), None)
+                if declaration is None:
+                    continue
+            if declaration.type not in ("lexical_declaration", "variable_declaration"):
+                continue
+            for declarator in declaration.children:
+                if declarator.type != "variable_declarator":
+                    continue
+                name = declarator.child_by_field_name("name")
+                value = declarator.child_by_field_name("value")
+                if name is None or name.type != "identifier" or value is None:
+                    continue
+                held = self._held_names(value)
+                if held:
+                    containers[name.text.decode("utf8")] = held
+        return containers
+
+    @staticmethod
+    def _held_names(value: Node) -> list[str]:
+        held: list[str] = []
+        if value.type == "array":
+            held = [item.text.decode("utf8") for item in value.named_children if item.type == "identifier"]
+        elif value.type == "object":
+            for item in value.named_children:
+                if item.type == "pair":
+                    target = item.child_by_field_name("value")
+                    if target is not None and target.type == "identifier":
+                        held.append(target.text.decode("utf8"))
+                elif item.type == "shorthand_property_identifier":
+                    held.append(item.text.decode("utf8"))
+        return held
+
     def _extract_calls_for_function(self, func_node: Node, source_code: str) -> list[RawCall]:
         """Collect every call expression in `func_node`, not descending
         into a nested function's own body."""
@@ -551,6 +724,20 @@ class JavaScriptParser:
         for child in func_node.children:
             self._collect_calls(child, source_code, calls)
         return calls
+
+    # Parents that bind a function to a name of its own (a variable, a property, a class field): such a function is extracted as a
+    # function of its own, so its calls are its own.
+    _NAMED_FUNCTION_PARENTS = frozenset({"variable_declarator", "pair", "field_definition", "public_field_definition"})
+
+    def _starts_own_function(self, node: Node) -> bool:
+        """Whether the calls under `node` belong to a function of its own, not to the function being extracted. A declaration, a
+        method, and a function bound to a name are; a callback written inside a function (an argument, a JSX attribute such as
+        `onClick={() => f()}`) is not: its calls and reads are the enclosing function's, so `f` gets its caller."""
+        if node.type in ("function_declaration", "generator_function_declaration", "method_definition"):
+            return True
+        if node.type in ("arrow_function", "function_expression", "generator_function"):
+            return node.parent is not None and node.parent.type in self._NAMED_FUNCTION_PARENTS
+        return False
 
     def _collect_calls(self, node: Node, source_code: str, calls: list[RawCall]) -> None:
         call: Optional[RawCall] = None
@@ -562,7 +749,7 @@ class JavaScriptParser:
             call = self._extract_jsx(node)
         if call is not None:
             calls.append(call)
-        if node.type in self._NESTED_FUNCTION_TYPES:
+        if self._starts_own_function(node):
             return
         for child in node.children:
             self._collect_calls(child, source_code, calls)
@@ -782,6 +969,7 @@ class JavaScriptParser:
         decorators: Optional[list[str]] = None,
     ) -> ExtractedFunction:
         return ExtractedFunction(
+            **self._scope_kwargs(value_node, source_code),
             name=name,
             qualified_name=qualified,
             signature=self._get_signature(whole, source_code),

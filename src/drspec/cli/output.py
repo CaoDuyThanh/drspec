@@ -13,14 +13,19 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import re
 from datetime import datetime
 from enum import Enum
+from pathlib import Path
 from typing import Any, Optional
 
+import click
 import typer
 
 from drspec.core import tracing
+from drspec.core.compact_format import has_body
+from drspec.core.settings import value_of as settings_value
 
 
 # =============================================================================
@@ -282,6 +287,14 @@ def _render_field(key: str, value: Any, indent: int) -> None:
         _render_hit_list(label, value, indent)
         return
 
+    if key == "functions" and isinstance(value, list) and value and all(isinstance(row, dict) and "hits" in row and "lines" in row for row in value):
+        _render_function_rows(label, value, indent)  # `search --lines --by-function` (refs' owner files have `functions` too: their rows have accesses)
+        return
+
+    if key == "outside_functions" and isinstance(value, list) and value and all(isinstance(row, dict) and "hits" in row for row in value):
+        _render_outside_rows(label, value, indent)
+        return
+
     if key == "blocks" and isinstance(value, list) and value:
         _render_block_list(label, value, indent)
         return
@@ -319,6 +332,13 @@ def _render_field(key: str, value: Any, indent: int) -> None:
         typer.echo(f"{pad}{label}:")
         for item in value:
             typer.echo(f"{pad}  - {_format_scalar(item)}")
+        return
+
+    if isinstance(value, str) and "\n" in value:  # a statement of several lines (a code site): its continuation lines under the label
+        first, *rest = value.split("\n")
+        typer.echo(f"{pad}{label}: {first}")
+        for line in rest:
+            typer.echo(f"{pad}  {line}".rstrip())
         return
 
     typer.echo(f"{pad}{label}: {_format_scalar(value)}")
@@ -410,7 +430,38 @@ def _render_grouped_records(key: str, label: str, records: list[dict[str, Any]],
         typer.echo(f"{pad}  {_group_title(file_path, group, noun)}")
         for record in group:
             typer.echo(f"{pad}    ID: {_id_value(record)}")
-            _render_fields(record, indent + 3, skip=_GROUPED_SKIP)
+            body = has_body(record)  # a function row of `search --with-source`; any other record keeps all its fields
+            _render_fields(record, indent + 3, skip=_GROUPED_SKIP | _SOURCE_FIELDS if body else _GROUPED_SKIP)
+            if body:
+                _render_source_body(record, indent + 3)  # the body under its row
+
+
+#: The keys of a function row's body (`search --with-source`): the text is written under the row by `_render_source_body`.
+_SOURCE_FIELDS = frozenset({"source", "source_lines"})
+
+
+def _render_source_body(record: dict[str, Any], indent: int) -> None:
+    """A function row's body, if it has one: its span shown on a line, then the body's lines as `source_get` shows them (numbered as in
+    the file when the body is cut)."""
+    if not isinstance(record.get("source"), str):
+        return
+    pad = "  " * indent
+    typer.echo(f"{pad}Source (lines {record['source_lines']}):")
+    for line in record["source"].split("\n"):
+        typer.echo(f"{pad}  {line}")
+
+
+def _chain_skip(edge: dict[str, Any]) -> frozenset[str]:
+    """The chain fields `deps get` leaves out of the text: `Top`/`Leaf` only when true, and no `Via` on a depth-1 entry (the first hop
+    is reached from the target itself, so its label says nothing). The JSON keeps all three on every entry."""
+    skip = set()
+    if not edge.get("top"):
+        skip.add("top")
+    if not edge.get("leaf"):
+        skip.add("leaf")
+    if edge.get("depth") == 1:
+        skip.add("via")
+    return frozenset(skip)
 
 
 def _render_edge_list(label: str, direction: str, edges: list[dict[str, Any]], indent: int) -> None:
@@ -429,7 +480,7 @@ def _render_edge_list(label: str, direction: str, edges: list[dict[str, Any]], i
                 relation = edge.get("relation", "calls")
                 arrow = f"--{relation}--> " if direction == "outgoing" else f"<--{relation}-- "
                 typer.echo(f"{pad}    {arrow}{_id_value(edge)}")
-                _render_fields(edge, indent + 3, skip=_GROUPED_SKIP | {"relation"})
+                _render_fields(edge, indent + 3, skip=_GROUPED_SKIP | {"relation"} | _chain_skip(edge))
         return
     typer.echo(f"{pad}{label}:")
     for i, edge in enumerate(edges):
@@ -455,13 +506,48 @@ def _clipped_note(entry: dict[str, Any]) -> str:
     return f"  [clipped, line is {length} chars]" if length else ""
 
 
+def _line_numbers_text(row: dict[str, Any]) -> str:
+    """The line numbers of a `--by-function` row: `1, 2, 3`, and `(20 shown, +25)` after them when more hits were counted than shown."""
+    text = ", ".join(str(number) for number in row["lines"])
+    return f"{text} ({len(row['lines'])} shown, +{row['more_lines']})" if row.get("more_lines") else text
+
+
+def _render_function_rows(label: str, rows: list[dict[str, Any]], indent: int) -> None:
+    """`search --lines --by-function`: the functions with a hit, grouped by file (the file is printed once above its functions), one line
+    per function: its name and id tail, the hit count and the line numbers. With `--with-text` the first hit's line under it."""
+    pad = "  " * indent
+    typer.echo(f"{pad}{label}:")
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        groups.setdefault(row["file_path"], []).append(row)
+    for number, (path, group) in enumerate(groups.items()):
+        if number:
+            typer.echo()
+        typer.echo(f"{pad}  {path}")
+        for row in group:
+            name = row["function_id"][len(path) + 2:]  # the id without its file: `Class::fn#hash`
+            typer.echo(f"{pad}    {name}  hits: {row['hits']}  lines: {_line_numbers_text(row)}")
+            if "text" in row:
+                typer.echo(f"{pad}        {row['text'].strip()}")
+
+
+def _render_outside_rows(label: str, rows: list[dict[str, Any]], indent: int) -> None:
+    """The hits of a `--by-function` search that are in no function (module level, a yaml file): one line per file."""
+    pad = "  " * indent
+    typer.echo(f"{pad}{label}:")
+    for row in rows:
+        typer.echo(f"{pad}  {row['file_path']} (no function)  hits: {row['hits']}  lines: {_line_numbers_text(row)}")
+        if "text" in row:
+            typer.echo(f"{pad}      {row['text'].strip()}")
+
+
 def _render_hit_list(label: str, hits: list[dict[str, Any]], indent: int) -> None:
     """`live_search` line hits, in grep's own `file:line:text` shape."""
     pad = "  " * indent
     typer.echo(f"{pad}{label}:")
     for hit in hits:
         function_id = hit.get("function_id")
-        suffix = _in_function([function_id] if function_id else [])
+        suffix = "  [yaml]" if hit.get("kind") == "yaml" else _in_function([function_id] if function_id else [])  # a yaml line: no function
         typer.echo(f"{pad}  {hit['file_path']}:{hit['line']}:{hit['text']}{_clipped_note(hit)}{suffix}")
 
 
@@ -540,13 +626,161 @@ def output_pretty(response: dict[str, Any]) -> None:
         _output_error_pretty(response.get("error", {}))
 
 
+#: The tail of a line search that the text and compact renderings leave out: the examples, the hint and the list of unreadable files
+#: are data for `status --details` and not for every search. The JSON keeps every key.
+SEARCH_TAIL_KEYS = ("unscanned_files", "unreadable_files")
+#: What the text and compact renderings leave out of an answer: the search tail, and `excluded` (what `--exclude-path`/`--no-tests` removed:
+#: the note says it in one line; the JSON keeps the key).
+TEXT_LEFT_OUT = (*SEARCH_TAIL_KEYS, "excluded")
+SEARCHED_NOT_IN_GRAPH = "{count} searched file(s) are not in the graph yet (queued): results about functions may be missing"
+
+
+def _without_common_indent(block: dict[str, Any]) -> dict[str, Any]:
+    """A context block with the indent all of its non-blank lines share taken off (so they keep their indentation relative to each
+    other) and the trailing whitespace taken off. The same block object when nothing in it changes."""
+    lines = block["context"]
+    indents = [len(line["text"]) - len(line["text"].lstrip()) for line in lines if line["text"].strip()]
+    common = min(indents, default=0)
+    shown = [{**line, "text": line["text"][common:].rstrip() if line["text"].strip() else ""} for line in lines]
+    if all(new["text"] == line["text"] for new, line in zip(shown, lines)):
+        return block
+    return {**block, "context": shown}
+
+
+def _stripped_hit(hit: dict[str, Any]) -> dict[str, Any]:
+    """A hit whose line has no leading or trailing whitespace. The same hit object when it has none."""
+    return hit if hit["text"] == hit["text"].strip() else {**hit, "text": hit["text"].strip()}
+
+
+def _shown_text(data: Any) -> Any:
+    """`search --lines` hits and context blocks as the text and compact views show them. A hit's line loses its leading and trailing
+    whitespace (its number says where it is); a block loses only the indent its lines share. JSON keeps the raw text. An answer with
+    nothing to trim is returned as the same object."""
+    if not isinstance(data, dict) or "pattern" not in data:
+        return data
+    changes: dict[str, Any] = {}
+    hits = data.get("hits")
+    if isinstance(hits, list):
+        shown = [_stripped_hit(hit) if isinstance(hit, dict) and isinstance(hit.get("text"), str) else hit for hit in hits]
+        if any(new is not old for new, old in zip(shown, hits)):
+            changes["hits"] = shown
+    blocks = data.get("blocks")
+    if isinstance(blocks, list):
+        shown = [_without_common_indent(block) if isinstance(block, dict) and isinstance(block.get("context"), list) else block for block in blocks]
+        if any(new is not old for new, old in zip(shown, blocks)):
+            changes["blocks"] = shown
+    return {**data, **changes} if changes else data
+
+
+#: The keys of a call expression's text (`deps get`'s unresolved call sites): a call spread over several lines is one line in text and compact.
+_CALL_TEXT_KEYS = ("call", "call_site", "call_sites")
+
+
+def _collapsed_calls(value: Any) -> Any:
+    """The call expressions of the answer with every run of spaces, tabs and newlines as one space (text and compact only: the JSON keeps
+    the raw text). The same object when nothing changes."""
+    if isinstance(value, list):
+        items = [_collapsed_calls(item) for item in value]
+        return value if all(new is old for new, old in zip(items, value)) else items
+    if not isinstance(value, dict):
+        return value
+    out: dict[str, Any] = {}
+    changed = False
+    for key, item in value.items():
+        new = " ".join(item.split()) if key in _CALL_TEXT_KEYS and isinstance(item, str) else _collapsed_calls(item)
+        changed = changed or new != item
+        out[key] = new
+    return out if changed else value
+
+
+def _with_spans(value: Any) -> Any:
+    """The answer with the line span of each function row (`search`, `deps get`, `refs get`) as one field, `lines` (`99-610`), in the
+    place of its `start_line` and `end_line`. A function row is a record with `function_id`, `start_line` and `end_line` and no `body`
+    (a `source_get` record keeps its two numbers and its body: its text is the function's own). Anything else is returned as it is."""
+    if isinstance(value, list):
+        items = [_with_spans(item) for item in value]
+        return value if all(new is old for new, old in zip(items, value)) else items  # (nothing to add: the same list)
+    if not isinstance(value, dict):
+        return value
+    row = "function_id" in value and "start_line" in value and "end_line" in value and "body" not in value
+    out: dict[str, Any] = {}
+    changed = row
+    for key, item in value.items():
+        if row and key == "start_line":
+            out["lines"] = f"{value['start_line']}-{value['end_line']}"
+        elif row and key == "end_line":
+            continue
+        else:
+            new = _with_spans(item)
+            changed = changed or new is not item
+            out[key] = new
+    return out if changed else value  # (no row to add a span to, and nothing under it changed: the same object, as `text_view` gives it)
+
+
+#: The call-line numbers of a `deps get` record as JSON lists (`core/call_lines.py`): the text and compact forms show `at` and `context`.
+CALL_LIST_KEYS = ("call_lines", "call_lines_more")
+
+
+def _call_records_view(data: Any, compact: bool) -> Any:
+    """The callers and callees of a `deps get` as the text and compact forms show them: the JSON-only lists of call lines are left out. A
+    compact table needs the same keys in every row, so when some row of a side has `at` (or `context`), the compact form gives every row
+    that key too, empty when the row has no line (the compact form leaves an empty default out). A key no row has is not added: its name
+    would be a column of the table's header for nothing. The same object when nothing changes."""
+    if not isinstance(data, dict):
+        return data
+    changes: dict[str, Any] = {}
+    for side in ("callers", "callees"):
+        records = data.get(side)
+        if not isinstance(records, list):
+            continue
+        dicts = [record for record in records if isinstance(record, dict)]
+        fill = [key for key in ("at", "context") if compact and any(key in record for record in dicts)]
+        shown = []
+        for record in records:
+            if not isinstance(record, dict):
+                shown.append(record)
+                continue
+            if not any(key in record for key in CALL_LIST_KEYS) and all(key in record for key in fill):
+                shown.append(record)
+                continue
+            view = {key: value for key, value in record.items() if key not in CALL_LIST_KEYS}
+            for key in fill:
+                view.setdefault(key, "")
+            if compact and isinstance(view.get("at"), str):
+                view["at"] = view["at"].replace(", ", ",")  # the compact cell has no space: `at=11,12`
+            shown.append(view)
+        if any(new is not old for new, old in zip(shown, records)):
+            changes[side] = shown
+    return {**data, **changes} if changes else data
+
+
+def text_view(data: Any, compact: bool = False) -> Any:
+    """The answer as the text and compact renderings show it: the search tail (`SEARCH_TAIL_KEYS`) is dropped, and when files the
+    search read are not in the graph yet, one sentence in `note` says how many. Not when the index-incomplete note is shown (its `index`
+    key): that note already says it. The lines of a search are shown without their indentation (`_shown_text`). Anything else is
+    returned unchanged."""
+    data = _collapsed_calls(_with_spans(_shown_text(_call_records_view(data, compact))))
+    if not isinstance(data, dict) or not any(key in data for key in TEXT_LEFT_OUT):
+        return data
+    view = {key: value for key, value in data.items() if key not in TEXT_LEFT_OUT}
+    unscanned = data.get("unscanned_files")
+    if unscanned and "index" not in data:  # the index-incomplete note is shown (its `index` key): it already says the same
+
+        sentence = SEARCHED_NOT_IN_GRAPH.format(count=unscanned["count"])
+        view["note"] = f"{view['note']} {sentence}" if view.get("note") else sentence
+    return view
+
+
 def _output_success_pretty(data: dict[str, Any]) -> None:
     """Format success data for human reading."""
+    data = text_view(data)
     if "message" in data:
         typer.echo(typer.style("✓ ", fg=typer.colors.GREEN, bold=True) + str(data["message"]))
         typer.echo()
 
-    _render_fields(data, indent=0, skip=frozenset({"message"}))
+    # `init` says .gitignore in one `Gitignore:` line; the boolean beside it stays in the JSON only
+    skip = {"message", "gitignore_updated"} if "gitignore" in data else {"message"}
+    _render_fields(data, indent=0, skip=frozenset(skip))
 
 
 def _output_error_pretty(error: dict[str, Any]) -> None:
@@ -587,23 +821,109 @@ def render_text(response: dict[str, Any]) -> str:
     return buffer.getvalue().rstrip("\n")
 
 
-def output(response: dict[str, Any], json_output: bool = False) -> None:
-    """Output response in appropriate format.
+#: The forms a result is printed in. `compact` is the shorter of the compact form and the labelled text: the MCP server's own default, rendered
+#: by the MCP server's own function (no second selector). `text` is the labelled text; `json` is the JSON document (the same as `--json`).
+FORMATS = ("text", "compact", "json")
+FORMAT_ENVIRONMENT = "DRSPEC_FORMAT"
 
-    This is the main output function that should be used by commands.
-    It respects the global `--json`/`--no-json` flag.
+
+def _root_obj() -> dict[str, Any]:
+    ctx = click.get_current_context(silent=True)
+    if ctx is None or not isinstance(ctx.find_root().obj, dict):
+        return {}
+    return ctx.find_root().obj
+
+
+def _command_format() -> Optional[str]:
+    """The `--format` the command that runs was given (`status` names its own `output_format`)."""
+    ctx = click.get_current_context(silent=True)
+    if ctx is None:
+        return None
+    value = ctx.params.get("format") or ctx.params.get("output_format")
+    return value.lower() if isinstance(value, str) and value else None
+
+
+def stored_format() -> Optional[str]:
+    """The `output.format` the project's settings file (`_drspec/config.toml`) sets, or None when it does not set one. The file is read
+    directly (no database and no worker): the CLI's output needs no other process."""
+    db_path = _root_obj().get("db_path") or Path.cwd() / "_drspec" / "contracts.db"
+    value, source = settings_value("output.format", db_path, environ={})
+    return value if source == "file" and value in FORMATS else None
+
+
+def explicit_format() -> Optional[str]:
+    """The form asked for on this command line or in the environment: the command's `--format`, the global `--format`, DRSPEC_FORMAT. None
+    when none of them is given (the stored setting and the default are not asked for)."""
+    root = _root_obj().get("format")
+    environment = os.environ.get(FORMAT_ENVIRONMENT, "").strip().lower()
+    return _command_format() or (root if root in FORMATS else None) or (environment if environment in FORMATS else None)
+
+
+def chosen_format(json_output: bool = False) -> str:
+    """The form a result is printed in: `--json` (json), else the explicit form (`explicit_format`), else the stored `output.format`; `compact`
+    when none of them is set. A flag beats the environment and the setting."""
+    if json_output:
+        return "json"
+    return explicit_format() or stored_format() or "compact"
+
+
+def _tool_name() -> Optional[str]:
+    """The MCP tool of the command that runs: `deps get` is `deps_get`. None when the command has no tool of that name."""
+    ctx = click.get_current_context(silent=True)
+    words: list[str] = []
+    while ctx is not None and ctx.parent is not None:  # (the names from the command down to the root's child: not the program's own command path)
+        words.insert(0, ctx.info_name or "")
+        ctx = ctx.parent
+    if not words:
+        return None
+    from drspec import mcp_server
+
+    name = _CLI_TOOL_NAMES.get("_".join(words), "_".join(words))
+    return name if name in mcp_server.tool_names() else None
+
+
+#: The CLI commands whose MCP tool has another name (`deps unused` is the tool `unused`).
+_CLI_TOOL_NAMES = {"deps_unused": "unused"}
+
+
+def compact_text(response: dict[str, Any]) -> Optional[str]:
+    """The text the MCP server gives the same answer without `format`: the compact form, or the labelled text when that is shorter. None
+    when the command has no MCP tool, or its answer is not a record (the command's own text is then printed)."""
+    tool = _tool_name()
+    payload = response.get("data")
+    if tool is None or not isinstance(payload, dict):
+        return None
+    from drspec import mcp_server
+
+    return mcp_server._render_tool_result(payload, mcp_server._format_of(tool, "compact"), tool)
+
+
+def output(response: dict[str, Any], json_output: bool = False) -> None:
+    """Output response in the form `chosen_format` picks (see there): the JSON document, the compact form (the MCP's), or the labelled text.
+
+    Errors are always the labelled text. The stdout is the answer alone: progress and messages go to stderr as before.
 
     Args:
         response: Response dictionary to output.
-        json_output: If True, output compact JSON. Otherwise, output the
-            default Graphify-style labeled plain text.
+        json_output: True for `--json`: the JSON document.
     """
     if tracing.enabled():
         _note_result(response, json_output)
-    if json_output:
+    form = chosen_format(json_output)
+    if form == "json":
         output_json(response)
-    else:
-        output_pretty(response)
+        return
+    if form == "compact" and response.get("success"):
+        typer.echo(compact_or_text(response, render_text(response)))
+        return
+    output_pretty(response)
+
+
+def compact_or_text(response: dict[str, Any], own_text: str) -> str:
+    """The answer in the compact form (the MCP's own rendering, `compact_text`) when that is not longer than `own_text`, the text this command
+    prints by default; else `own_text`. So the default is never longer than the text it replaces."""
+    compact = compact_text(response) if response.get("success") else None
+    return compact if compact is not None and len(compact) <= len(own_text) else own_text
 
 
 def _note_result(response: dict[str, Any], json_output: bool) -> None:

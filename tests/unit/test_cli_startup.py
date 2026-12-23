@@ -13,7 +13,7 @@ from typer.testing import CliRunner
 HEAVY = ("matplotlib", "numpy", "pydantic", "tree_sitter", "tree_sitter_cpp", "tree_sitter_python", "tree_sitter_javascript", "tree_sitter_rust", "duckdb", "pandas")
 NOT_AT_START = ("drspec.server", "drspec.visualization", "drspec.contracts", "drspec.parsers", "drspec.core.scanner", "drspec.core.embedder", "drspec.cli.commands.serve", "drspec.cli.commands.contract")
 
-COMMANDS = "scan search serve ack mcp-serve init status config contract source verify deps refs strings learn vision worker trace".split()
+COMMANDS = "scan search serve ack mcp-serve init status config contract source verify deps refs strings learn vision worker trace legend".split()  # (legend: added last, so the order users know is kept)
 
 
 @pytest.fixture

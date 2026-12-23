@@ -136,7 +136,11 @@ class TestWhatTheRecordKeeps:
     def test_a_default_is_left_out(self, built):
         _root, connection = built
         function = next(f for f in _records(connection)["a.py"]["functions"] if f["name"] == "other")
-        assert set(function) <= {"function_id", "name", "code_hash", "calls", "parameter_tokens", "symbol_reads", "first_param_name", "declared_param_types"}
+        # (`local_names` is kept when the function binds a name: a restored function shadows a name as it did when it was parsed)
+        assert set(function) <= {
+            "function_id", "name", "code_hash", "calls", "parameter_tokens", "symbol_reads", "first_param_name", "declared_param_types",
+            "local_names",
+        }
         assert "decorators" not in function and "is_method" not in function and "is_async" not in function
 
     def test_the_records_are_much_smaller_than_the_full_form(self, built):
@@ -177,6 +181,15 @@ class TestThePackedRecord:
             }, {"function_id": "elsewhere.py::g#1", "name": "g", "code_hash": "d"}],
         }
         assert unpack(pack(record, "m.py"), "m.py") == record
+
+    def test_a_restored_function_reads_its_symbols_as_reads(self):
+        from drspec.parsers.models import RawSymbolRead
+
+        function, _ = graph_sync._restore_function(
+            {"function_id": "m.py::f#1234abcd", "name": "f", "code_hash": "c", "symbol_reads": [{"name": "K", "text": "K"}]},
+            "m.py", "python",
+        )
+        assert function.symbol_reads == [RawSymbolRead(name="K", text="K")]
 
     def test_the_plain_form_of_an_older_database_reads_the_same(self):
         record = {"language": "python", "functions": [{"function_id": "a.py::f#1", "name": "f", "code_hash": "c"}]}

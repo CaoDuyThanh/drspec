@@ -94,6 +94,36 @@ class TestTheHarness:
         table = bench.table(results, bench.render_all(results))
         assert "search functions" in table and "tokenizer:" in table
 
+    def test_a_value_that_is_not_its_default_survives_the_round_trip(self):
+        """The negative cases: each field at a value other than its default is written, and the decoder gives it back (a writer that dropped
+        one would lose it here, both at the top level and in a record)."""
+        from drspec import mcp_server
+
+        callee = {"function_id": "src/b.py::g#abcd1234", "file_path": "src/b.py", "function_name": "g", "status": "VERIFIED", "possibly_stale": True,
+                  "has_contract": True, "depth": 2, "relation": "calls"}
+        payload = {"function_id": "src/a.py::f#abcd1234", "file_path": "src/a.py", "function_name": "f", "status": "VERIFIED", "possibly_stale": True,
+                   "signature": "def f(x):", "depth": 2, "direction": "callees", "semantic": True, "truncated": True, "callees": [callee], "callers": []}
+        results = [{"tool": "deps_get", "mode": "", "payload": payload, "text": mcp_server._render_tool_result(payload, None)}]
+        assert bench.check_lossless(results, bench.render_all(results)) == []
+        for aliases in (False, True):
+            decoded = _round_trip(payload, aliases=aliases)
+            assert decoded["truncated"] is True and decoded["semantic"] is True and decoded["possibly_stale"] is True
+            assert decoded["status"] == "VERIFIED" and decoded["depth"] == 2 and decoded["direction"] == "callees"
+            assert decoded["callees"][0]["status"] == "VERIFIED" and decoded["callees"][0]["possibly_stale"] is True
+            assert decoded["callees"][0]["has_contract"] is True and decoded["callees"][0]["depth"] == 2
+
+    def test_a_writer_that_drops_a_non_default_field_is_reported(self, monkeypatch):
+        """A broken writer table: a `truncated: true` written as dropped. The reader view keeps it, so the harness reports the difference."""
+        from drspec import mcp_server
+        from drspec.core import compact_format
+
+        payload = _search([_record("src/a.py", "f")], truncated=True)
+        results = [{"tool": "search", "mode": "functions", "payload": payload, "text": mcp_server._render_tool_result(payload, None)}]
+        assert bench.check_lossless(results, bench.render_all(results)) == []
+        writer_rule = compact_format._unwritten_top
+        monkeypatch.setattr(compact_format, "_unwritten_top", lambda key, value, p: key == "truncated" or writer_rule(key, value, p))
+        assert any("does not" in problem for problem in bench.check_lossless(results, bench.render_all(results)))
+
     def test_the_questions_have_answers_and_every_result_they_name_is_in_the_file(self):
         document = json.loads(bench.QUESTIONS_FILE.read_text())
         assert len(document["questions"]) == 20

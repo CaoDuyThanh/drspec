@@ -13,10 +13,9 @@ is covered over several passes instead of one long stall.
 from __future__ import annotations
 
 import json
-import os
 import time
 from pathlib import Path
-from typing import Iterator, Optional
+from typing import Optional
 
 import duckdb
 
@@ -45,41 +44,6 @@ def project_root_for(db_path: Path) -> Optional[Path]:
     if db_path.parent.name == STATE_DIR:
         return db_path.parent.parent
     return None
-
-
-def iter_supported_sorted(root: Path, scanner: Scanner, after: tuple[str, ...] = (), extra_suffixes: tuple[str, ...] = ()) -> Iterator[str]:
-    """Project-relative paths of scannable files (and files with one of `extra_suffixes`, the documents) in a
-    fixed order, starting after the `after` path (given as its components)."""
-
-    def walk(directory: Path, parts: tuple[str, ...]) -> Iterator[str]:
-        try:
-            entries = sorted(os.scandir(directory), key=lambda entry: entry.name)
-        except OSError:
-            return
-        for entry in entries:
-            entry_parts = parts + (entry.name,)
-            path = Path(entry.path)
-            try:
-                is_dir = entry.is_dir(follow_symlinks=False)
-                is_file = entry.is_file(follow_symlinks=False)
-            except OSError:
-                continue
-            if is_dir:
-                if not parts and entry.name == STATE_DIR:
-                    continue
-                if scanner.should_ignore(path, root):
-                    continue
-                if after and entry_parts < after[: len(entry_parts)]:
-                    continue  # the whole directory sorts before the cursor
-                yield from walk(path, entry_parts)
-            elif is_file:
-                if not (scanner.is_supported(path) or (extra_suffixes and path.name.lower().endswith(extra_suffixes))) or scanner.should_ignore(path, root):
-                    continue
-                if after and entry_parts <= after:
-                    continue
-                yield "/".join(entry_parts)
-
-    yield from walk(root, ())
 
 
 def discover_new_files(

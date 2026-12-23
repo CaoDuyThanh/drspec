@@ -202,9 +202,10 @@ def scan_command(
     if summary.get("files_skipped_by_gitignore"):
         data["skipped_note"] = f"{summary['files_skipped_by_gitignore']} file(s) left out because .gitignore ignores them (scan.include names folders to read anyway)"
     from drspec.core.config_keys import YAML_MISSING, yaml_available, yaml_files_in_project
+    from drspec.core.settings import read_all_settings
 
     if not yaml_available():  # said once for the scan, not once per file: the yaml files it lists are not read
-        found = yaml_files_in_project(db_path.parent.parent)
+        found = yaml_files_in_project(db_path.parent.parent, read_all_settings(db_path))
         if found:
             note = f"{found} yaml file(s) not read: {YAML_MISSING}."
             data["note"] = f"{data['note']} {note}" if data.get("note") else note

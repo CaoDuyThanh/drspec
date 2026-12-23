@@ -43,7 +43,6 @@ _stand_in_for_matplotlib()
 from tests.tools import outside_guard  # noqa: E402
 
 # The end-of-run tier report, printed only with DRSPEC_TIER_REPORT=1 (reports only; see tests/README.md).
-# Matplotlib must be stubbed before test plugins import application modules.
 from tests.tools.tier_summary import (  # noqa: E402, F401
     pytest_runtest_call,
     pytest_runtest_protocol,
@@ -92,6 +91,14 @@ def _isolated_environment(tmp_path_factory):
     # No worker process starts by itself. The embedding model folder is an EMPTY folder of the test area: the repository is read-only for tests,
     # and the weights are not committed, so no test may rely on them (a test that needs an embedder fakes it; `embed_text`, `load_model`).
     patch.setenv("DRSPEC_DISABLE_AUTO_WORKER", "1")
+    # The CLI prints the compact form by default; the tests that pin the labelled text keep it through the environment (the tests that pin the
+    # default set it themselves). A test that spawns `drspec` inherits it.
+    patch.setenv("DRSPEC_FORMAT", "text")
+    # Typer colours its help when GITHUB_ACTIONS, FORCE_COLOR (any value, "0" too) or PY_COLORS is set, and the escape codes then cut the
+    # sentences the help tests look for. It reads them once, at its first help, so they are settled here for the whole session.
+    for name in ("FORCE_COLOR", "PY_COLORS"):
+        patch.delenv(name, raising=False)
+    patch.setenv("_TYPER_FORCE_DISABLE_TERMINAL", "1")
     # The identity of the code (`core/build_id.py`) is the package version and the names, sizes and MODIFICATION TIMES of its source files. A test that
     # starts a real worker compares the worker's identity with the one of this process; if any source file is touched between the two (an editor, a
     # checkout, another session's run), the client finds the worker outdated, stops it and the test's held connection breaks with "Broken pipe" /
@@ -343,3 +350,20 @@ def fixed_build(monkeypatch):
     monkeypatch.setattr(mcp_server, "_upgrade_notice_given", False)
     yield
     build_id.reset_for_tests()
+
+
+@pytest.fixture(autouse=True)
+def _memory_connection_settings_in_the_test_folder(tmp_path, monkeypatch):
+    """A connection with no database file of its own (`:memory:`) has no settings file (`core/settings.config_path`), so its settings
+    could not be set. The tests that write a setting through such a connection keep it in their own folder instead: `tmp_path/_drspec/
+    config.toml`. A connection with a file, and a path, are read as they are."""
+    from drspec.core import settings as settings_module
+
+    original = settings_module.config_path
+
+    def config_path(target):
+        if target is not None and not isinstance(target, (str, os.PathLike)) and original(target) is None:
+            return tmp_path / "_drspec" / settings_module.CONFIG_FILE
+        return original(target)
+
+    monkeypatch.setattr(settings_module, "config_path", config_path)

@@ -1,10 +1,10 @@
-"""Settings stored in the `config` table, and the `config` command / MCP tools."""
+"""Settings: the value rules (`parse_value`), the settings file that holds the choices (`_drspec/config.toml`), and the `config` command.
+In memory: the project is a folder path (`tmp_path`), no database file; the command runner works through `kept_project`."""
 
 from __future__ import annotations
 
 import json
 
-import duckdb
 import pytest
 from typer.testing import CliRunner
 
@@ -19,8 +19,6 @@ from drspec.core.settings import (
     reset_setting,
     set_setting,
 )
-from drspec.db import init_schema
-from drspec.db.queries import set_config
 
 runner = CliRunner()
 
@@ -28,11 +26,10 @@ POLL_BLOCK = "  Key: worker.poll_interval\n    Value: 60.0\n    Default: 60.0\n 
 
 
 @pytest.fixture
-def conn():
-    connection = duckdb.connect(":memory:")  # only the `config` table is read and written: no file
-    init_schema(connection)
-    yield connection
-    connection.close()
+def project(tmp_path):
+    """A project folder (`_drspec/` exists, as `init` makes it); the settings file is `_drspec/config.toml`, created by the first change."""
+    (tmp_path / "_drspec").mkdir()
+    return tmp_path / "_drspec" / "contracts.db"  # (the database path the settings are taken from; no file is made at it)
 
 
 @pytest.mark.unit
@@ -69,51 +66,54 @@ class TestParsing:
 
 
 @pytest.mark.unit
-class TestStorage:
-    def test_defaults_until_set(self, conn):
-        assert get_setting(conn, "worker.poll_interval") == 60.0
-        assert get_setting(conn, "worker.rescan_budget") == 200
-        assert get_setting(conn, "embedding.enabled") is True
+class TestTheFile:
+    def test_defaults_until_set(self, project):
+        assert get_setting(project, "worker.poll_interval") == 60.0
+        assert get_setting(project, "worker.rescan_budget") == 200
+        assert get_setting(project, "embedding.enabled") is True
 
-    def test_set_get_reset_round_trip(self, conn):
-        assert set_setting(conn, "worker.rescan_budget", "25") == 25
-        assert get_setting(conn, "worker.rescan_budget") == 25
-        assert conn.execute("SELECT key, value FROM config").fetchall() == [("setting:worker.rescan_budget", "25")]  # stored under the setting prefix
-        assert reset_setting(conn, "worker.rescan_budget") == 200
-        assert get_setting(conn, "worker.rescan_budget") == 200
+    def test_set_get_reset_round_trip(self, project):
+        assert set_setting(project, "worker.rescan_budget", "25") == 25
+        assert get_setting(project, "worker.rescan_budget") == 25
+        assert (project.parent / "config.toml").read_text().endswith("[worker]\nrescan_budget = 25\n")  # written under its section
+        assert reset_setting(project, "worker.rescan_budget") == 200
+        assert get_setting(project, "worker.rescan_budget") == 200
 
-    def test_an_unknown_key_is_an_error_naming_the_known_ones(self, conn):
+    def test_the_first_change_creates_the_file_with_its_three_line_header(self, project):
+        set_setting(project, "embedding.enabled", False)
+        lines = (project.parent / "config.toml").read_text().splitlines()
+        assert lines[0].startswith("# drspec settings for this project.") and lines[2].startswith("# Deleting this file restores every default.")
+        assert "[embedding]" in lines and "enabled = false" in lines
+
+    def test_an_unknown_key_is_an_error_naming_the_known_ones(self, project):
         with pytest.raises(SettingError) as read:
-            get_setting(conn, "nope")
+            get_setting(project, "nope")
         with pytest.raises(SettingError) as write:
-            set_setting(conn, "nope", 1)
+            set_setting(project, "nope", 1)
         assert str(read.value) == f"Unknown setting: 'nope'. Known: {', '.join(sorted(SETTINGS))}."  # every known key, sorted
         assert str(write.value) == str(read.value)
 
-    def test_a_stored_value_that_became_invalid_falls_back_to_the_default(self, conn):
-        set_config(conn, "setting:worker.rescan_budget", json.dumps(-5))
-        assert get_setting(conn, "worker.rescan_budget") == 200
-        set_config(conn, "setting:worker.rescan_budget", "not json")
-        assert get_setting(conn, "worker.rescan_budget") == 200
+    def test_a_value_that_does_not_fit_leaves_the_file_as_it_was(self, project):
+        set_setting(project, "worker.rescan_budget", 25)
+        before = (project.parent / "config.toml").read_text()
+        with pytest.raises(SettingError):
+            set_setting(project, "worker.rescan_budget", -5)
+        assert (project.parent / "config.toml").read_text() == before
 
-    def test_read_all_matches_the_individual_reads(self, conn):
-        set_setting(conn, "embedding.top_n", 500)
-        assert read_all_settings(conn)["embedding.top_n"] == 500
-        assert read_all_settings(conn) == {key: get_setting(conn, key) for key in SETTINGS}
+    def test_read_all_matches_the_individual_reads(self, project):
+        set_setting(project, "embedding.top_n", 500)
+        assert read_all_settings(project)["embedding.top_n"] == 500
+        assert read_all_settings(project) == {key: get_setting(project, key) for key in SETTINGS}
 
-    def test_settings_do_not_collide_with_internal_config_keys(self, conn):
-        set_config(conn, "embedding:[\"artifacts\", \"a.py::f\"]", "internal")
-        set_setting(conn, "embedding.enabled", False)
-        assert get_setting(conn, "embedding.enabled") is False
-        assert conn.execute("SELECT value FROM config WHERE key LIKE 'embedding:%'").fetchone()[0] == "internal"
-
-    def test_list_marks_non_defaults(self, conn):
-        set_setting(conn, "worker.poll_interval", 30)
-        rows = {r["key"]: r for r in list_settings(conn)}
+    def test_list_marks_non_defaults_and_says_where_each_comes_from(self, project, monkeypatch):
+        monkeypatch.delenv("DRSPEC_FORMAT", raising=False)  # (the test runner sets it: output.format would come from there)
+        set_setting(project, "worker.poll_interval", 30)
+        rows = {r["key"]: r for r in list_settings(project)}
         assert rows["worker.poll_interval"] == {
-            "key": "worker.poll_interval", "value": 30.0, "default": 60.0, "is_default": False, "description": "Seconds between background passes.",
+            "key": "worker.poll_interval", "value": 30.0, "default": 60.0, "is_default": False, "source": "file",
+            "description": "Seconds between background passes.",
         }
-        assert rows["worker.rescan_budget"]["is_default"] is True
+        assert rows["worker.rescan_budget"]["source"] == "default" and rows["worker.rescan_budget"]["is_default"] is True
         assert set(rows) == set(SETTINGS)
         assert [key for key, row in rows.items() if not row["is_default"]] == ["worker.poll_interval"]  # only the one that was set
 
@@ -125,8 +125,8 @@ class TestConfigCommand:
         after = json.loads(runner.invoke(app, ["--json", "config", "set", "worker.poll_interval", "15"]).output)["data"]
         reset = json.loads(runner.invoke(app, ["--json", "config", "reset", "worker.poll_interval"]).output)["data"]
 
-        assert (before["value"], before["is_default"]) == (60.0, True)
-        assert (after["value"], after["is_default"]) == (15.0, False)
+        assert (before["value"], before["is_default"], before["source"]) == (60.0, True, "default")
+        assert (after["value"], after["is_default"], after["source"]) == (15.0, False, "file")
         assert (reset["value"], reset["is_default"]) == (60.0, True)
         runner.invoke(app, ["--json", "config", "set", "worker.rescan_budget", "25"])  # and a value that was set is there for the next command
         stays = json.loads(runner.invoke(app, ["--json", "config", "get", "worker.rescan_budget"]).output)["data"]
@@ -136,13 +136,13 @@ class TestConfigCommand:
         data = json.loads(runner.invoke(app, ["--json", "config", "get"]).output)["data"]
 
         assert [s["key"] for s in data["settings"]] == list(SETTINGS)  # all of them, in the order they are declared
-        assert {"key": "worker.poll_interval", "value": 60.0, "default": 60.0, "is_default": True, "description": "Seconds between background passes."} in data["settings"]
+        assert {"key": "worker.poll_interval", "value": 60.0, "default": 60.0, "is_default": True, "source": "default", "description": "Seconds between background passes."} in data["settings"]
 
     def test_text_output_leads_each_setting_with_its_key(self, kept_project):
         result = runner.invoke(app, ["config", "get"])
 
         assert result.output.startswith("Settings:\n")
-        assert POLL_BLOCK in result.output
+        assert POLL_BLOCK.replace("    Is Default: Yes\n", "    Is Default: Yes\n    Source: default\n") in result.output
         assert result.output.count("  Key: ") == len(SETTINGS)  # one block per setting, each led by its key
 
     def test_bad_input_is_a_clean_error(self, kept_project):

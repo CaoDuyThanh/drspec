@@ -95,7 +95,7 @@ def readable_prefixes() -> tuple:
 #: result everywhere; the answer is not a violation, and the end of the run counts them.
 ABOVE_MARKERS = frozenset(
     {".git", "pyproject.toml", "package.json", "Cargo.toml", "go.mod", "pom.xml", "build.gradle", "Makefile", "_drspec"}
-    | {"pytest.ini", ".pytest.ini", "tox.ini", "setup.cfg", "setup.py", "conftest.py"}  # (what a pytest session, even a nested one, looks for above its folder)
+    | {"pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml", "tox.ini", "setup.cfg", "setup.py", "conftest.py"}  # (what a pytest session, even a nested one, looks for above its folder)
     | {".matplotlib-repo"}  # (matplotlib asks, the first time it is USED, not imported, whether its folder is a development checkout)
 )
 
@@ -111,6 +111,7 @@ _found: list = []
 #: What was answered or left unrecorded, for the whole run (printed at its end).
 _absent: Counter = Counter()  # project marker name -> probes answered "absent"
 _unrecorded: Counter = Counter()  # library -> accesses made while it was being imported that would have been outside
+_unrecorded_coverage: Counter = Counter()  # accesses coverage's tracer made during a test that would have been outside
 
 
 def _text(path: Any) -> str | None:
@@ -217,6 +218,19 @@ class OutsideAccess(PermissionError):
         super().__init__(13, f"a test touched a path it may not ({call}): {path}", path)
 
 
+def _asked_by_coverage() -> bool:
+    """Whether coverage's tracer is asking: it looks at the Python's install folders (and above them) to decide whether to measure a
+    file, the first time it meets one and again when a test changes `sys.path`. Only that callback counts, so a run started with
+    `coverage run` is still guarded."""
+    frame = sys._getframe(1)
+    while frame is not None:
+        code = frame.f_code
+        if code.co_name == "_should_trace" and code.co_filename.endswith(os.path.join("coverage", "control.py")):
+            return True
+        frame = frame.f_back
+    return False
+
+
 def _record(call: str, *entries: tuple) -> None:
     """Record every path among `entries` (`(path, mode)`, mode "read", "look" or "write") that may not be touched that way; refuse the call
     when the test is not allowed to touch the outside."""
@@ -232,6 +246,9 @@ def _record(call: str, *entries: tuple) -> None:
                 continue
             if importing:  # (a library being imported: not an act of the test; counted, so that it is seen)
                 _unrecorded[getattr(_state, "library", "?")] += 1
+                continue
+            if _asked_by_coverage():  # (the measuring tool, not the test; counted too)
+                _unrecorded_coverage["lookups"] += 1
                 continue
             if looking and _blocking:
                 name = _is_marker_probe(_text(path))
@@ -513,6 +530,7 @@ class Guard:
         terminalreporter.write_line(f"  answered 'absent': {sum(_absent.values())} probes of project markers above the area ({probes})")
         libraries = ", ".join(f"{name} {count}" for name, count in _unrecorded.most_common()) or "-"
         terminalreporter.write_line(f"  unrecorded accesses inside third-party imports: {sum(_unrecorded.values())}, libraries: {libraries}")
+        terminalreporter.write_line(f"  unrecorded lookups by coverage's tracer: {_unrecorded_coverage['lookups']}")
         terminalreporter.write_line(f"  tests exempted by @pytest.mark.outside: {len(_exempt)}")
         if _exempt:
             terminalreporter.write_sep("-", f"tests allowed to touch the outside (@pytest.mark.outside): {len(_exempt)}")

@@ -36,6 +36,11 @@ class RawMemberAccess:
     one after this one down to the written one, dot-joined (`z`; `c.d` for `a.b` in `a.b.c.d = x`). Empty for any other access."""
 
 
+LOCAL_RECEIVER = "<local>"
+"""The receiver of a bare call whose callee is a binding in scope at the call (a parameter, a `let`, a closure): a local value, so the
+call is to no function of that name. Rust only (`parsers.rust_parser`); the resolver reads it as "not a function"."""
+
+
 @dataclass
 class RawCall:
     """One call expression, extracted directly from a `call`/`call_expression`
@@ -212,6 +217,12 @@ class ExtractedFunction:
     """The function's own syntax subtree contains an error, so what was extracted from it
     cannot be trusted; the scanner leaves such a function out."""
     parameter_tokens: list[str] = field(default_factory=list)
+    local_names: list[str] = field(default_factory=list)
+    """Python: the names bound in this function's own scope (parameters, assignment, loop and comprehension targets,
+    `with`/`except` aliases, walrus targets, imports; not what it declares `global`/`nonlocal`). A call or a read of one of
+    them is not a read of a same-named function."""
+    module_containers: dict = field(default_factory=dict)
+    """Python: the module-level containers (`NAME = (f, g)`, a list, a set, or a dict's values) and the bare names each holds."""
     """One token per parameter (its declared type, or its name when untyped); the part
     of the function's identifier that tells same-named definitions apart."""
     discriminator: str = ""

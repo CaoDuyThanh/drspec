@@ -170,7 +170,9 @@ class TestWhatWasLeftUnresolved:
         unresolved = data["unresolved"]
         assert unresolved["count"] == 1 and unresolved["functions_total"] == 1
         function = unresolved["functions"][0]
-        assert function["function_name"] == "lost" and function["lines"] == [{"line": 13, "kind": "write", "site": "z.n", "receiver": "z"}]
+        assert function["function_name"] == "lost" and function["lines"] == [
+            {"line": 13, "kind": "write", "site": "z.n", "receiver": "z", "reason": "receiver_from_call_unknown"},
+        ]
         assert "unresolved" in unresolved["note"] and "may read or write" in unresolved["note"]
 
     def test_a_member_with_no_resolved_access_says_so_and_does_not_look_unused(self, project):
@@ -268,7 +270,7 @@ class TestAClassThatDeclaresTheMemberIsNeverReplaced:
         data = _refs("ContextB::counter")
         assert data["owners"] == [] and data["total_accesses"] == 0
         assert "owner_resolved" not in data and "owner_note" not in data
-        assert data["note"] == "No access to ContextB::counter is recorded ('ContextB' declares 'counter'; C++ only, a scan records the accesses)."
+        assert data["note"] == "No access to ContextB::counter is recorded ('ContextB' declares 'counter'; searched C++ (the scan's records))."
         assert data["other_owners_of_the_name"] == ["Context"]  # (said, not used)
 
     def test_a_member_a_base_declares_counts_as_declared(self, project):
@@ -414,7 +416,7 @@ class TestTheUnresolvedAccessesInThreeModes:
 
     def test_count_gives_only_the_numbers_and_the_note(self, unresolved_many):
         unresolved = unresolved_many["count"]["unresolved"]
-        assert set(unresolved) == {"count", "functions_total", "note"} and unresolved["count"] == 4
+        assert set(unresolved) == {"count", "functions_total", "by_reason", "note"} and unresolved["count"] == 4
         assert "Counted by file" not in unresolved["note"] and "Listed under" not in unresolved["note"]
 
     def test_a_result_with_nothing_unresolved_has_no_list_and_no_note(self, unresolved_many):
@@ -446,3 +448,9 @@ class TestTheMcpToolHasTheSameDefault:
     def test_the_argument_is_passed_on(self, monkeypatch, tmp_path):
         seen, _result = self._calls(monkeypatch, {"unresolved": "count"}, tmp_path)
         assert seen[0]["unresolved"] == "count"
+
+    def test_the_path_prefix_is_passed_on_and_absent_when_not_given(self, monkeypatch, tmp_path):
+        seen, _result = self._calls(monkeypatch, {"path_prefix": "src/"}, tmp_path)
+        assert seen[0]["path_prefix"] == "src/"
+        seen, _result = self._calls(monkeypatch, {}, tmp_path)
+        assert seen[0]["path_prefix"] is None

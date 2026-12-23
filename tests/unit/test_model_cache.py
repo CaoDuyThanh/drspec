@@ -199,6 +199,8 @@ class TestOneDownloadAtATime:
 
 
 def _fake_fastembed(monkeypatch, record):
+    """`fastembed` and `huggingface_hub` are fake modules in `sys.modules` (as in test_embedder): `_get_model` imports both, and a real
+    import of the hub library reads files outside the test's own folder."""
     import types
 
     class FakeEmbedding:
@@ -207,7 +209,13 @@ def _fake_fastembed(monkeypatch, record):
 
     fake = types.ModuleType("fastembed")
     fake.TextEmbedding = FakeEmbedding
+    hub = types.ModuleType("huggingface_hub")
+    hub_utils = types.ModuleType("huggingface_hub.utils")
+    hub_utils.disable_progress_bars = lambda: None
+    hub.utils = hub_utils
     monkeypatch.setitem(sys.modules, "fastembed", fake)
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
+    monkeypatch.setitem(sys.modules, "huggingface_hub.utils", hub_utils)
 
 
 class TestWhatTheUserSees:

@@ -69,13 +69,14 @@ class TestRecords:
     def test_values_that_would_be_read_as_something_else_survive(self):
         record = _record("a.py", "f", relation="123", confidence="true", depth=2)
         record["signature"] = "tab\there\nand a newline"
-        decoded = _round_trip(_search([record], note="12", pattern='"quoted"'))
-        assert decoded["matches"][0] == compact.clipped(record) and decoded["note"] == "12" and decoded["pattern"] == '"quoted"'
+        payload = _search([record], note="12", pattern='"quoted"')
+        decoded = _round_trip(payload)
+        assert decoded == bench.canonical(payload) and decoded["note"] == "12" and decoded["pattern"] == '"quoted"'
 
     def test_records_that_lack_a_field_are_grouped_and_come_back_without_it(self):
         sparse = _search([_record("a.py", "f"), {"function_id": "b.py::g#1", "file_path": "b.py"}])  # the second has no status, signature or stale flag
         text = compact.encode(sparse)
-        assert not text.startswith(compact.JSON_MARK) and "!st" in text and bench.decode(text) == compact.clipped(sparse)
+        assert not text.startswith(compact.JSON_MARK) and "!st" in text and bench.decode(text) == bench.canonical(sparse)
 
     def test_a_shape_it_cannot_group_is_written_as_json_and_comes_back(self):
         odd = _search([{"function_id": "a.py::f#1", "file_path": "a.py", "x": 1, "y": 2}, {"function_id": "b.py::g#1", "file_path": "b.py", "y": 2, "x": 1}])  # keys in another order
@@ -108,13 +109,13 @@ class TestEachShapeOfResult:
 
     def test_deps_get_lists_each_side_grouped_by_file(self):
         text = compact.encode(self.DEPS)
-        assert "# callees function_id function_name file_path depth relation confidence has_contract status possibly_stale" in text
+        assert "# callees function_id file_path depth relation confidence has_contract status possibly_stale" in text  # (the name is the id's: not named)
         assert "  helper#22222222\td=1" in text  # the defaults of relation, confidence, has_contract, status and possibly_stale are not written
-        assert "callers: []" in text
+        assert "callers: []" not in text  # (an empty list is the default of a list: not written)
 
     def test_the_long_caveat_is_a_code(self):
         text = compact.encode(self.UNUSED)
-        assert UNUSED_CAVEAT not in text and "caveat: ~2" in text and "path_filter: null" in text
+        assert UNUSED_CAVEAT not in text and "caveat: ~2" in text and "path_filter" not in text  # (a null argument echo is not written)
 
     def test_the_hint_of_a_line_search_is_a_code(self):
         payload = {"pattern": "x", "total_hits": 0, "unscanned_files": {"count": 1, "examples": ["a.c"], "hint": UNSCANNED_HINT}}
@@ -134,7 +135,7 @@ class TestHitsAndBlocks:
     ]}
 
     def test_hits_come_back_exactly(self):
-        assert _round_trip(self.HITS) == self.HITS
+        assert _round_trip(self.HITS) == bench.canonical(self.HITS)
 
     def test_a_function_that_repeats_under_a_file_is_written_once(self):
         assert compact.encode(self.HITS).count("f#11111111") == 1
@@ -169,7 +170,7 @@ class TestWhoReadsAndWritesAMember:
     }
 
     def test_it_comes_back_exactly(self):
-        assert _round_trip(self.PAYLOAD) == self.PAYLOAD
+        assert _round_trip(self.PAYLOAD) == bench.canonical(self.PAYLOAD)
 
     def test_it_is_grouped_owner_then_file_then_function_with_each_path_written_once(self):
         text = compact.encode(self.PAYLOAD)
@@ -185,7 +186,7 @@ class TestWhoReadsAndWritesAMember:
 class TestTheNote:
     def test_the_note_that_follows_from_the_index_is_a_code(self):
         payload = _search([_record("a.py", "f")], index={"pending": 4, "total": 281}, note=NOTE.format(pending=4, total=281))
-        assert "note: ~I" in compact.encode(payload) and _round_trip(payload) == compact.clipped(payload)
+        assert "note: ~I" in compact.encode(payload) and _round_trip(payload) == bench.canonical(payload)
 
     def test_another_note_is_kept(self):
         payload = _search([_record("a.py", "f")], index={"pending": 4, "total": 281}, note="Showing 1 of 2")
@@ -260,7 +261,7 @@ WRITTEN_THROUGH = {
 @pytest.mark.unit
 class TestTheWriteThroughMarkIsKept:
     def test_it_comes_back_exactly_and_only_the_marked_base_has_the_field(self):
-        assert _round_trip(WRITTEN_THROUGH) == WRITTEN_THROUGH
+        assert _round_trip(WRITTEN_THROUGH) == bench.canonical(WRITTEN_THROUGH)
         written = compact.encode(WRITTEN_THROUGH)
         assert written.startswith("~B")  # not the JSON fallback
         assert written.count('{"written_through":"n"}') == 2 and written.count("written_through") == 2  # only on the two marked accesses
@@ -274,7 +275,7 @@ class TestNestedListsAreGrouped:
         text = mcp_server._render_tool_result(DEPS_UNRESOLVED, None)
         written = compact.encode(DEPS_UNRESOLVED)
         assert len(written) < len(text) and len(written) < len(json.dumps(DEPS_UNRESOLVED)) / 2
-        assert bench.decode(written) == DEPS_UNRESOLVED
+        assert bench.decode(written) == bench.canonical(DEPS_UNRESOLVED)
         assert "{ unresolved_callers" in written.split("\n") and written.count("defined in several places") == 1  # the reason once, not once per site
 
     def test_a_field_that_is_the_same_in_every_record_is_written_once(self):
@@ -284,13 +285,13 @@ class TestNestedListsAreGrouped:
 
     def test_the_records_under_a_record_follow_it_as_rows(self):
         written = compact.encode(REFS_UNRESOLVED)
-        assert "{ unresolved" in written.split("\n") and "# functions function_id function_name file_path lines[line,kind,site,receiver]" in written
+        assert "{ unresolved" in written.split("\n") and "# functions function_id file_path lines[line,kind,site,receiver]" in written  # (the name is the id's)
         assert "   10\tread\titem.count\titem" in written.split("\n")  # a row of three spaces and the cells under its function
-        assert bench.decode(written) == REFS_UNRESOLVED
+        assert bench.decode(written) == bench.canonical(REFS_UNRESOLVED)
 
     def test_a_record_with_an_empty_list_under_it_comes_back_with_the_empty_list(self):
         payload = {"x": 1, "functions": [{"function_id": "a.py::f#1", "file_path": "a.py", "lines": []}, {"function_id": "a.py::g#2", "file_path": "a.py", "lines": [{"n": 1}]}]}
-        assert bench.decode(compact.encode(payload)) == payload
+        assert bench.decode(compact.encode(payload)) == bench.canonical(payload)
 
     def test_a_list_of_records_that_are_not_functions_is_a_table_with_a_marker_for_a_missing_field(self):
         rows = [{"event": "pass", "ms": 12.5, "note": "~starts with a tilde"}, {"event": "rescan", "ms": 3}, {"ms": 4, "event": "request", "sql": "SELECT 1"}]
@@ -389,3 +390,17 @@ class TestNeverLongerThanTheTextForm:
             for line in compact.encode(payload).split("\n"):
                 if re.match(r"^[A-Za-z_]+: \[", line):
                     assert '{"' not in line, f"{name}: {line[:80]}"
+
+
+class TestAYamlHit:
+    def test_a_yaml_line_is_a_row_with_yaml_in_its_function_column(self):
+        payload = {
+            "pattern": "max_load", "semantic": False, "files_searched": 2, "total_hits": 2, "truncated": False,
+            "hits": [
+                {"file_path": "config/app.yaml", "line": 3, "text": "    max_load: 7", "function_id": None, "kind": "yaml"},
+                {"file_path": "src/a.cpp", "line": 2, "text": "x", "function_id": "src/a.cpp::load#abcd1234"},
+            ],
+        }
+        text = compact.encode(payload)
+        assert not text.startswith(compact.JSON_MARK)
+        assert "3\tyaml\t    max_load: 7" in text

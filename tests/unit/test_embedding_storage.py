@@ -375,8 +375,16 @@ def migrated_template(old_template, tmp_path_factory):
     copy this file; the tests that check the migration run it on their own copy)."""
     path = tmp_path_factory.mktemp("migrated") / "contracts.db"
     shutil.copyfile(old_template, path)
+    _copy_settings_file(old_template, path)
     assert ensure_embedding_layout(path) == "migrated"
     return path
+
+
+def _copy_settings_file(template, path):
+    """The settings file (`_drspec/config.toml`) beside a template database goes with each copy of it: it is not in the database."""
+    source = template.parent / "config.toml"
+    if source.exists():
+        shutil.copyfile(source, path.parent / "config.toml")
 
 
 class TestRebuildingAnOldDatabase:
@@ -392,6 +400,7 @@ class TestRebuildingAnOldDatabase:
         path = tmp_path / "_drspec" / "contracts.db"
         path.parent.mkdir()
         shutil.copyfile(migrated_template, path)
+        _copy_settings_file(migrated_template, path)
         return path
 
     def test_the_fixture_really_is_the_old_layout(self, old):

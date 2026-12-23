@@ -108,6 +108,12 @@ class ResolutionInput:
     project_function_index: dict[str, list[str]] = field(default_factory=dict)
     """function_name -> [function_id, ...], project-wide — only consulted
     when `deep_scan` is True."""
+    lexical_functions: dict[str, list[str]] = field(default_factory=dict)
+    """Python: a bare name -> [function_id, ...] for a function defined in this caller or in a function it is nested in
+    (`python_scope.FileScopes.lexical`). Checked before the module's own names."""
+    shadowed_names: frozenset = frozenset()
+    """Python: names this caller binds (a parameter, a local, a loop or comprehension variable, an import alias) that are not
+    such a function: a bare call on one of them is not a call to a module-level function of the same name."""
 
 
 def resolve_calls(fact: ResolutionInput) -> list[ResolvedCall]:
@@ -148,6 +154,12 @@ def _resolve_bare(fact: ResolutionInput, name: str) -> "list[tuple[str, str]] | 
     """Resolve a bare imported name, then same-file (with the C++-only
     class-membership check first), then the opt-in fallback.
     """
+    if name in fact.lexical_functions:
+        return _targets(fact.lexical_functions[name])
+    if name in fact.shadowed_names and name not in fact.imported_names:
+        return None  # bound in this caller (or a function it is nested in) as a local: not a module function of the name
+    # A name the caller imports is shadowed too, but its import is what it means: resolved below, from imported_names.
+
     if name in fact.imported_names:
         return _targets(fact.imported_names[name])
 

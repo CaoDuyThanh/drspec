@@ -99,3 +99,43 @@ def _resolve_one(fact: ReferenceResolutionInput, read: PropertyReadSite) -> Opti
         return properties.get(read.name)
 
     return None  # receiver's class isn't statically known — never guessed
+
+
+def resolve_function_values(
+    symbol_reads: list,
+    lexical_functions: dict[str, list[str]],
+    shadowed_names: frozenset,
+    module_functions: dict[str, list[str]],
+    imported_names: dict[str, list[str]],
+    module_containers: dict[str, list[str]],
+) -> list[ResolvedReference]:
+    """A function used as a value: a bare name read in a function (not called, not an argument name, not a local) that means a
+    function, gets a reference from that function. The name means what `call_resolver` gives a bare call: a function visible in
+    the lexical scope, else a local (no edge), else the module's own function or an imported one. A read of a module-level
+    container (`STEPS = (f, g)`, a dict's values) refers to the functions it holds, so that a function reading `STEPS` reads
+    `f` and `g` (the container itself is not a function). A name with more than one candidate is not guessed.
+
+    `symbol_reads` is the function's `(name, text)` reads of bare names. Confidence is EXTRACTED, the only tier a reference has.
+    """
+    sites: dict[str, list[str]] = {}
+
+    def add(ids: list[str], text: str) -> None:
+        if len(ids) == 1:
+            sites.setdefault(ids[0], []).append(text)
+
+    def module_level(name: str) -> list[str]:
+        if name in module_functions:
+            return list(module_functions[name])
+        return list(imported_names.get(name, []))
+
+    for name, text in symbol_reads:
+        if name in lexical_functions:
+            add(lexical_functions[name], text)
+        elif name in shadowed_names and name not in imported_names:
+            continue  # a local, a parameter or a loop variable: not the module's function of the name (an import is resolved below)
+        elif name in module_functions or name in imported_names:
+            add(module_level(name), text)
+        elif name in module_containers:
+            for held in module_containers[name]:  # bound at module level: the caller's own locals do not hide them
+                add(module_level(held), text)
+    return [ResolvedReference(callee_id=callee, reference_site="; ".join(texts)) for callee, texts in sites.items()]

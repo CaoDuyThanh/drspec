@@ -13,8 +13,10 @@ from drspec.cli.output import output, success_response, error_response
 from drspec.contracts import DEFAULT_CONFIDENCE_THRESHOLD, set_confidence_threshold
 from drspec.cli.commands.scan import _progress_line
 from drspec.core.indexing import scan_message, scan_whole_project, start_indexing
+from drspec.core.project_files import is_tracked
 from drspec.core.resources import get_templates_path
 from drspec.db.connection import ensure_db_directory, get_connection, init_schema
+from drspec.core.settings_migration import migrate_from_database
 from drspec.db.fk_migration import ensure_fk_layout
 from drspec.db.identity_migration import ensure_identity_layout
 from drspec.db.migration import MigrationError, ensure_embedding_layout
@@ -87,6 +89,26 @@ def update_gitignore(project_root: Path) -> bool:
     return True
 
 
+GITIGNORE_LEFT_ALONE = "left alone (--no-gitignore)"
+
+
+def describe_gitignore(project_root: Path, updated: bool) -> str:
+    """The text of the `Gitignore:` line `init` prints, once `update_gitignore` has run. It names the file and the line,
+    says 'tracked' only when git tracks .gitignore, and says how to skip the edit next time."""
+    if not updated:
+        return f"already has '{GITIGNORE_ENTRY}'"
+    where = "tracked file; use --no-gitignore to skip" if is_tracked(project_root, ".gitignore") else "use --no-gitignore to skip"
+    return f"added '{GITIGNORE_ENTRY}' to .gitignore ({where})"
+
+
+def apply_gitignore(project_root: Path, skip: bool) -> tuple[bool, str]:
+    """`init`'s .gitignore step: (whether the file changed, the `Gitignore:` text). With `skip` (--no-gitignore) the file is not touched."""
+    if skip:
+        return False, GITIGNORE_LEFT_ALONE
+    updated = update_gitignore(project_root)
+    return updated, describe_gitignore(project_root, updated)
+
+
 def copy_agent_templates(templates_src: Path, agents_dest: Path) -> list[str]:
     """Copy agent templates to _drspec/agents/.
 
@@ -157,7 +179,8 @@ def setup_ide_integrations(
                     "path": str(output_dir),
                     "files_created": len(created_files),
                 }
-                if hasattr(setup, "get_skill_path"):  # (Claude Code: the skill that says when to run the contract workflow)
+                if hasattr(setup, "get_skill_path") and setup.get_skill_path(project_root).is_file():  # (Claude Code: the skill that says
+                    # when to run the contract workflow; none when `contracts.guidance` is off)
                     results[ide_name]["skill"] = str(setup.get_skill_path(project_root).relative_to(project_root))
                 # The tools themselves (`mcp__drspec__search` and the rest) come from the MCP server the client is
                 # told to start, so the provider's MCP file gets the drspec entry too.
@@ -219,7 +242,12 @@ def init_command(
     no_ide: bool = typer.Option(
         False,
         "--no-ide",
-        help="Skip IDE integration entirely",
+        help="Skip IDE integration entirely (it does not skip the .gitignore edit: see --no-gitignore)",
+    ),
+    no_gitignore: bool = typer.Option(
+        False,
+        "--no-gitignore",
+        help="Do not touch .gitignore: the _drspec/ entry is not added (by default it is added once, and the output says so).",
     ),
     non_interactive: bool = typer.Option(
         False,
@@ -273,6 +301,7 @@ def init_command(
         drspec init --scan                    # Set up, then scan the whole project at full speed and wait
         drspec init --scan --no-wait          # Set up, queue the whole project and return at once
         drspec init --no-index                # Set up only; start no worker
+        drspec init --no-gitignore            # Set up without touching .gitignore
 
     After the setup the worker is started, and it indexes the project in the background (about 20% of the machine,
     one parser when the machine is busy). 'drspec scan' finishes the index at full speed; the scan options
@@ -375,6 +404,9 @@ def init_command(
                 ensure_embedding_layout(db_path)
                 ensure_fk_layout(db_path)
                 ensure_identity_layout(db_path)
+                settings_report = migrate_from_database(db_path)
+                if settings_report:
+                    typer.echo(f"drspec: {settings_report}", err=True)
             except MigrationError as e:
                 output(error_response("MIGRATION_FAILED", str(e), {"db_path": str(db_path)}), json_output=json_output)
                 raise typer.Exit(1)
@@ -461,7 +493,7 @@ def init_command(
         templates_path = get_templates_path()
         copied_templates = copy_agent_templates(templates_path, agents_folder)
 
-        gitignore_updated = update_gitignore(project_root)
+        gitignore_updated, gitignore_text = apply_gitignore(project_root, skip=no_gitignore)
 
         ide_results = {}
         if selected_ides:
@@ -478,6 +510,7 @@ def init_command(
             "ide_integrations": ide_results if ide_results else None,
             "mcp_server": mcp_notes(ide_results) or None,
             "gitignore_updated": gitignore_updated,
+            "gitignore": gitignore_text,
             "confidence_threshold": confidence_threshold,
         })
 

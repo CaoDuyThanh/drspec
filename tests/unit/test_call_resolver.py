@@ -466,3 +466,5 @@ class TestConfidenceMergeAcrossSteps:
         resolved = resolve_calls(fact)
 
         assert _calls(resolved) == [("a.py::bar", "EXTRACTED", "bar(); some_alias_for_bar()")]
+
+

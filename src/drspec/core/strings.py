@@ -18,11 +18,16 @@ import duckdb
 from drspec.core import config_keys
 from drspec.core.changed_notice import add_changed_notice
 from drspec.core.config_keys import key_exists_under, normalize_key
-from drspec.db.queries import list_scanned_file_paths
+from drspec.core.staleness import drifted_file_paths
+from drspec.db.queries import list_scanned_file_paths, stale_file_paths_among
 
 #: The most hints of a possible prefix a key gets (a literal equal to the rest of the key, in code).
 MAX_PREFIX_HINTS = 3
 MODULE_LEVEL = "(module level)"
+#: The most lines a code site's statement shows; a longer one is cut here, and its last line ends with " ...".
+MAX_STATEMENT_LINES = 4
+_OPEN = "([{"
+_CLOSE = ")]}"
 
 
 def split_key(text: str) -> tuple[str, bool]:
@@ -74,6 +79,62 @@ def _enclosing(functions: List[tuple], line: int) -> tuple:
     return (best[2], best[3]) if best else (None, MODULE_LEVEL)
 
 
+def _statement_end(lines: List[str], index: int, column: int, comment: str, last: int) -> Optional[Tuple[int, int]]:
+    """`(line, column just past the end)` of the statement that the literal at `column` on line `index` is in: the first `;` at depth 0,
+    or the closing bracket that brings the depth below 0 (the call the literal is an argument of), with a `;` right after that bracket.
+    String and character literals and comments are skipped. None when no end is found up to line `last`."""
+    depth = 0
+    for line in range(index, last + 1):
+        text = lines[line]
+        quote = None
+        col = column if line == index else 0
+        while col < len(text):
+            ch = text[col]
+            if quote:  # inside a string or a character literal: only its end counts
+                if ch == "\\":
+                    col += 2
+                    continue
+                if ch == quote:
+                    quote = None
+            elif text.startswith(comment, col):
+                break
+            elif ch in "\"'":
+                quote = ch
+            elif ch in _OPEN:
+                depth += 1
+            elif ch in _CLOSE:
+                depth -= 1
+                if depth < 0:
+                    after = col + 1
+                    while after < len(text) and text[after] == " ":
+                        after += 1
+                    return (line, after + 1) if after < len(text) and text[after] == ";" else (line, col + 1)
+            elif ch == ";" and depth == 0:
+                return line, col + 1
+            col += 1
+    return None
+
+
+def statement_source(lines: List[str], index: int, column: int, language: str) -> str:
+    """The statement a code site is in, as one text: the site's line (stripped, as before), then the lines it goes on to, up to its end
+    (`_statement_end`) or `MAX_STATEMENT_LINES` lines. The continuation lines lose the indent they share; a statement longer than that is
+    cut, and its last line ends with " ...". A statement on one line is the site's line, unchanged."""
+    comment = "#" if language == "python" else "//"
+    last = min(len(lines) - 1, index + MAX_STATEMENT_LINES - 1)
+    end = _statement_end(lines, index, column, comment, last)
+    if end is not None and end[0] == index:
+        return lines[index].strip()
+    stop = end[0] if end is not None else last
+    shown = lines[index + 1 : stop + 1]
+    if end is not None:
+        shown[-1] = shown[-1][: end[1]]
+    common = min((len(line) - len(line.lstrip()) for line in shown if line.strip()), default=0)
+    body = [line[common:].rstrip() if line.strip() else "" for line in shown]
+    if end is None and last == index + MAX_STATEMENT_LINES - 1 and body:
+        body[-1] = f"{body[-1]} ..."  # longer than the lines shown
+    return "\n".join([lines[index].strip(), *body])
+
+
 def code_literals(
     conn: duckdb.DuckDBPyConnection,
     root: Optional[Path],
@@ -107,16 +168,28 @@ def code_literals(
         if matches:
             hit_files.append((path, text, matches))
     functions = _functions_by_file(conn, [path for path, _text, _matches in hit_files])
+    drifted = _drifted_paths(conn, root, [path for path, _text, _matches in hit_files])
     for path, text, matches in hit_files:
         lines = text.split("\n")
+        language = scanner.detect_language(path) or ""
         for literal, offset in matches:
             entry = found[literal]
             entry["total"] += 1
             if len(entry["sites"]) < per_key:
                 line = text.count("\n", 0, offset) + 1
                 function_id, function_name = _enclosing(functions.get(path, []), line)
-                entry["sites"].append({"function_id": function_id, "function_name": function_name, "file_path": path, "line": line, "source": lines[line - 1].strip()})
+                # the statement, from the file as it is now; a file that changed since the scan keeps its one line, as the lines search does
+                column = offset - (text.rfind("\n", 0, offset) + 1)
+                source = lines[line - 1].strip() if path in drifted else statement_source(lines, line - 1, column, language)
+                entry["sites"].append({"function_id": function_id, "function_name": function_name, "file_path": path, "line": line, "source": source})
     return found, read
+
+
+def _drifted_paths(conn: duckdb.DuckDBPyConnection, root: Optional[Path], paths: List[str]) -> Set[str]:
+    """The files that changed since the scan (the same check `search --lines` makes), among `paths`."""
+    if root is None or not paths:
+        return set()
+    return stale_file_paths_among(conn, paths) | drifted_file_paths(conn, paths, root)
 
 
 def _like_escaped(text: str) -> str:

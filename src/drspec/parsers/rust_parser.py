@@ -16,12 +16,12 @@ macro's arguments again as expressions, since the grammar leaves them as plain t
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import tree_sitter_rust as tsrust
 from tree_sitter import Language, Node, Parser
 
-from drspec.parsers.models import ExtractedFunction, ParseError, ParseResult, RawCall
+from drspec.parsers.models import LOCAL_RECEIVER, ExtractedFunction, ParseError, ParseResult, RawCall, RawSymbolRead
 from drspec.parsers.parameters import normalise_type, rust_parameter_tokens
 
 # Macros of the standard library and of the common ecosystem crates: no edge to them, but their arguments are code.
@@ -36,6 +36,8 @@ STANDARD_MACROS = frozenset({
 })
 # Wrapper types a receiver is seen through: `Box<T>`, `Rc<T>`, `Arc<T>`, `Option<T>`, `RefCell<T>`.
 _WRAPPERS = frozenset({"Box", "Rc", "Arc", "Option", "RefCell", "Cell", "Mutex", "RwLock", "Cow"})
+# Items inside a function body: their own facts are recorded when they are parsed, so a binding scan leaves them out.
+_NESTED_ITEMS = frozenset({"function_item", "impl_item", "trait_item", "mod_item", "macro_definition"})
 # Traits of the standard library that say nothing about which project method is called.
 _STD_BOUNDS = frozenset({
     "Clone", "Copy", "Debug", "Display", "Send", "Sync", "Sized", "Default", "PartialEq", "Eq", "Hash", "Ord", "PartialOrd",
@@ -79,13 +81,17 @@ class RustParser:
         if tree.root_node.has_error:
             result.has_errors = True
             self._collect_errors(tree.root_node, result.errors)
-        self._facts: dict = {"uses": [], "mods": [], "types": [], "impls": [], "traits": []}
+        self._facts: dict = {"uses": [], "mods": [], "types": [], "impls": [], "traits": [], "fns": []}
         raw: List[ExtractedFunction] = []
         self._walk_items(tree.root_node, "", False, raw, {})
         seen: Dict[tuple, ExtractedFunction] = {}
         for func in raw:  # `#[cfg]` variants of one function are one entry (the last wins); the same method in two `impl` headers are two
             seen[(func.qualified_name, tuple(func.parameter_tokens), func.discriminator)] = func
         result.functions = list(seen.values())
+        containers = self._module_containers(tree.root_node)
+        if containers:  # a function reads the file's constants by name: each function carries them (see `_module_containers`)
+            for func in result.functions:
+                func.module_containers = dict(containers)
         result.facts = self._facts
         return result
 
@@ -157,6 +163,10 @@ class RustParser:
         trait_node = node.child_by_field_name("trait")
         trait_name = self._type_name(trait_node, last_segment=True) if trait_node is not None else None
         bounds = self._bounds(node)
+        # `impl<R: Rewriter> Family for R`: the target is a generic parameter, so the impl applies to every type with the bound
+        blanket = None
+        if type_node.type == "type_identifier" and type_name in self._generic_names(node):
+            blanket = {"bounds": self._all_bounds(node).get(type_name, [])}
         owner = f"{type_name}::<{trait_name}>" if trait_name else type_name
         header = " ".join(type_node.text.decode("utf8").split())
         if trait_node is not None:
@@ -173,7 +183,10 @@ class RustParser:
                     func.discriminator = header
                     methods.append(func.qualified_name)
             attributes = []
-        self._facts["impls"].append({"mod": mod_path, "type": type_name, "type_path": self._type_path(type_node), "trait": trait_name, "methods": methods})
+        self._facts["impls"].append({
+            "mod": mod_path, "type": type_name, "type_path": self._type_path(type_node), "trait": trait_name, "methods": methods,
+            "blanket": blanket,
+        })
 
     def _trait(self, node: Node, mod_path: str, in_test: bool, out: List[ExtractedFunction]) -> None:
         name_node = node.child_by_field_name("name")
@@ -284,18 +297,209 @@ class RustParser:
         if any(c.type == "visibility_modifier" for c in node.children):
             decorators.append("pub")
         signature = " ".join(node.text[: body.start_byte - node.start_byte].decode("utf8").split())
+        scope = self._scope_kwargs(node)  # before the calls: a call's receiver depends on the bindings in reach at the call
         calls: List[RawCall] = []
         self._collect_calls(body, calls, 0)
         func = ExtractedFunction(
+            **scope,
             name=name, qualified_name=qualified, signature=signature, body=node.text.decode("utf8"),
             start_line=node.start_point[0] + 1, end_line=node.end_point[0] + 1, parent=parent,
             decorators=decorators, is_method=owner is not None and enclosing is None, is_async=is_async, calls=calls,
             parameter_tokens=rust_parameter_tokens(node), declared_param_types=self._declared_types(node, bounds),
             has_error=node.has_error,
         )
+        self._record_function(node, qualified, owner_type, func.is_method, body)
         out.append(func)
         self._nested(body, mod_path, in_test, out, bounds, qualified)
         return func
+
+    # ---- scope: the value reads of a function, and the bare calls on one of its bindings (see `resolve_rust_calls`)
+
+    # An item declares names of its own: a function nested in this one, an impl, a type. What it binds and reads is not ours.
+    _ITEM_TYPES = frozenset({
+        "function_item", "impl_item", "trait_item", "struct_item", "enum_item", "union_item", "type_item", "mod_item",
+        "const_item", "static_item", "macro_definition", "use_declaration",
+    })
+    # Not read: a macro's arguments (the tokens are not parsed as expressions here), a generic call `f::<T>` (its callee is a call).
+    _NOT_READ = frozenset({"macro_invocation", "token_tree", "generic_function"})
+    # The names a pattern binds: a constant or a variant path, a literal and `_` bind nothing.
+    _BINDS_NOTHING = frozenset({
+        "scoped_identifier", "_", "string_literal", "raw_string_literal", "integer_literal", "float_literal", "char_literal",
+        "boolean_literal", "remaining_field_pattern", "range_pattern",
+    })
+
+    def _scope_kwargs(self, function: Node) -> dict:
+        """The value reads of a function, and its bare calls on one of its bindings (`self._local_calls`, for `_call`).
+
+        The walk follows the source order, which is what a binding's reach is: a `let` binds after its value is read (so `let f = f(x);`
+        calls the function `f`); a closure's, a `match` arm's, an `if let`'s, a `while let`'s and a `for`'s bindings reach only their own
+        body; a parameter and a const generic reach the whole function. A read of a name a binding in reach has taken is not a read of
+        the function's module function of that name, and a bare call on such a name is recorded with the receiver `LOCAL_RECEIVER`."""
+        reads: list[RawSymbolRead] = []
+        self._local_calls: set = set()
+        scopes: list[set] = [set()]
+        params = function.child_by_field_name("parameters")
+        for param in (params.named_children if params is not None else []):
+            if param.type == "parameter":
+                self._bind_pattern(param.child_by_field_name("pattern"), scopes, reads)
+        generics = function.child_by_field_name("type_parameters")
+        for generic in (generics.named_children if generics is not None else []):
+            name = generic.child_by_field_name("name") if generic.type == "const_parameter" else None
+            if name is not None:
+                scopes[-1].add(name.text.decode("utf8"))
+        body = function.child_by_field_name("body")
+        if body is not None:
+            self._walk(body, scopes, reads)
+        return {"symbol_reads": reads}
+
+    def _walk(self, node: Node, scopes: list, reads: list) -> None:
+        kind = node.type
+        if kind in self._ITEM_TYPES or kind in self._NOT_READ:
+            return
+        if kind == "block":
+            scopes.append(set())
+            for child in node.children:
+                self._walk(child, scopes, reads)
+            scopes.pop()
+            return
+        if kind in ("let_declaration", "let_condition"):
+            # The value is read before the pattern binds: `let f = f(x);` calls the function, and the rest of the block sees `f`.
+            for field in ("value", "alternative"):
+                child = node.child_by_field_name(field)
+                if child is not None:
+                    self._walk(child, scopes, reads)
+            self._bind_pattern(node.child_by_field_name("pattern"), scopes, reads)
+            return
+        if kind == "closure_expression":
+            scopes.append(set())
+            params = node.child_by_field_name("parameters")
+            for param in (params.named_children if params is not None else []):
+                self._bind_pattern(param.child_by_field_name("pattern") if param.type == "parameter" else param, scopes, reads)
+            body = node.child_by_field_name("body")
+            if body is not None:
+                self._walk(body, scopes, reads)
+            scopes.pop()
+            return
+        if kind == "match_arm":
+            scopes.append(set())
+            self._bind_pattern(node.child_by_field_name("pattern"), scopes, reads)
+            value = node.child_by_field_name("value")
+            if value is not None:
+                self._walk(value, scopes, reads)
+            scopes.pop()
+            return
+        if kind in ("if_expression", "while_expression"):
+            scopes.append(set())
+            condition = node.child_by_field_name("condition")
+            if condition is not None:
+                self._walk(condition, scopes, reads)
+            body = node.child_by_field_name("consequence" if kind == "if_expression" else "body")
+            if body is not None:
+                self._walk(body, scopes, reads)
+            scopes.pop()
+            alternative = node.child_by_field_name("alternative")
+            if alternative is not None:
+                self._walk(alternative, scopes, reads)
+            return
+        if kind == "for_expression":
+            value = node.child_by_field_name("value")
+            if value is not None:
+                self._walk(value, scopes, reads)
+            scopes.append(set())
+            self._bind_pattern(node.child_by_field_name("pattern"), scopes, reads)
+            body = node.child_by_field_name("body")
+            if body is not None:
+                self._walk(body, scopes, reads)
+            scopes.pop()
+            return
+        if kind == "call_expression":
+            function = node.child_by_field_name("function")
+            if function is not None and function.type == "identifier":
+                if self._in_reach(function.text.decode("utf8"), scopes):
+                    self._local_calls.add(node.id)
+            elif function is not None and function.type not in ("scoped_identifier", "generic_function"):
+                self._walk(function, scopes, reads)  # a callee that is an expression, e.g. `(h.on_x)(d)`
+            arguments = node.child_by_field_name("arguments")
+            if arguments is not None:
+                self._walk(arguments, scopes, reads)
+            return
+        if kind == "identifier":
+            text = node.text.decode("utf8")
+            if not self._in_reach(text, scopes):
+                reads.append(RawSymbolRead(name=text, text=text))
+            return
+        if kind == "scoped_identifier":  # `Self::f`, `module::f`, `Type::f` as a value
+            name = node.child_by_field_name("name")
+            reads.append(RawSymbolRead(
+                name=name.text.decode("utf8") if name is not None else node.text.decode("utf8"),
+                text=node.text.decode("utf8"),
+            ))
+            return
+        for child in node.children:
+            self._walk(child, scopes, reads)
+
+    def _bind_pattern(self, node: Optional[Node], scopes: list, reads: list) -> None:
+        """The names a pattern binds into the innermost scope; a guard (a `match` arm's `if`) is read in it."""
+        if node is None:
+            return
+        if node.type == "identifier":
+            scopes[-1].add(node.text.decode("utf8"))
+            return
+        if node.type in self._BINDS_NOTHING:
+            return
+        if node.type == "field_pattern":  # `Point { x: p }` binds the pattern `p`; `Point { x }` (shorthand) binds `x`
+            pattern = node.child_by_field_name("pattern")
+            if pattern is not None:
+                self._bind_pattern(pattern, scopes, reads)
+            for child in node.named_children:
+                if child.type == "shorthand_field_identifier":
+                    scopes[-1].add(child.text.decode("utf8"))
+            return
+        for index, child in enumerate(node.children):
+            field = node.field_name_for_child(index)
+            if field == "type":  # the type of a `Some(x)` or `Point { .. }` pattern is a path, not a binding
+                continue
+            if field == "condition":
+                self._walk(child, scopes, reads)
+            else:
+                self._bind_pattern(child, scopes, reads)
+
+    @staticmethod
+    def _in_reach(name: str, scopes: list) -> bool:
+        return any(name in names for names in scopes)
+
+    def _module_containers(self, root: Node) -> dict[str, list[str]]:
+        """The top-level `const` and `static` items that hold names: `const STEPS: [fn(i32) -> i32; 2] = [step_a, step_b];`, a tuple,
+        a struct literal's fields. A function that reads `STEPS` reads the names it holds (see `resolve_rust_values`)."""
+        containers: dict[str, list[str]] = {}
+        for item in root.children:
+            if item.type not in ("const_item", "static_item"):
+                continue
+            name = item.child_by_field_name("name")
+            value = item.child_by_field_name("value")
+            if name is None or value is None:
+                continue
+            held = self._held_names(value)
+            if held:
+                containers[name.text.decode("utf8")] = held
+        return containers
+
+    @staticmethod
+    def _held_names(value: Node) -> list[str]:
+        if value.type in ("array_expression", "tuple_expression"):
+            return [child.text.decode("utf8") for child in value.named_children if child.type == "identifier"]
+        if value.type != "struct_expression":
+            return []
+        body = value.child_by_field_name("body")
+        held: list[str] = []
+        for item in (body.named_children if body is not None else []):
+            if item.type == "field_initializer":
+                target = item.child_by_field_name("value")
+                if target is not None and target.type == "identifier":
+                    held.append(target.text.decode("utf8"))
+            elif item.type == "shorthand_field_initializer" and item.named_children and item.named_children[0].type == "identifier":
+                held.append(item.named_children[0].text.decode("utf8"))
+        return held
 
     def _nested(self, node: Node, mod_path: str, in_test: bool, out: List[ExtractedFunction], bounds: Dict[str, str], enclosing: str) -> None:
         for child in node.children:
@@ -403,6 +607,49 @@ class RustParser:
                     bounds[left.text.decode("utf8")] = found
         return bounds
 
+    @staticmethod
+    def _generic_names(node: Node) -> set:
+        """The type parameters of an item: `R` and `R: Bound` in `impl<R: Bound>`."""
+        names: set = set()
+        parameters = node.child_by_field_name("type_parameters")
+        for item in (parameters.children if parameters is not None else []):
+            if item.type == "type_identifier":
+                names.add(item.text.decode("utf8"))
+            elif item.type == "constrained_type_parameter":
+                left = item.child_by_field_name("left")
+                if left is not None:
+                    names.add(left.text.decode("utf8"))
+        return names
+
+    def _all_bounds(self, node: Node) -> Dict[str, List[str]]:
+        """Generic parameter -> every bound that is not a standard-library trait (`T: Shape + Clone` -> `["Shape"]`), from the
+        parameter list and the `where` clause. `_bounds` keeps only the first; a blanket impl needs all of them."""
+        bounds: Dict[str, List[str]] = {}
+
+        def names_of(trait_bounds: Node) -> List[str]:
+            found: List[str] = []
+            for item in trait_bounds.children:
+                name = self._type_path(item) if item.type in ("type_identifier", "scoped_type_identifier", "generic_type") else None
+                if name and name.split("::")[-1] not in _STD_BOUNDS:
+                    found.append(name)
+            return found
+
+        parameters = node.child_by_field_name("type_parameters")
+        for item in (parameters.children if parameters is not None else []):
+            if item.type == "constrained_type_parameter":
+                left = item.child_by_field_name("left")
+                trait_bounds = item.child_by_field_name("bounds")
+                if left is not None and trait_bounds is not None:
+                    bounds.setdefault(left.text.decode("utf8"), []).extend(names_of(trait_bounds))
+        where = next((c for c in node.children if c.type == "where_clause"), None)
+        for item in (where.children if where is not None else []):
+            if item.type == "where_predicate":
+                left = item.child_by_field_name("left")
+                trait_bounds = item.child_by_field_name("bounds")
+                if left is not None and trait_bounds is not None and left.type == "type_identifier":
+                    bounds.setdefault(left.text.decode("utf8"), []).extend(names_of(trait_bounds))
+        return bounds
+
     def _declared_types(self, function_node: Node, bounds: Dict[str, str]) -> Dict[str, str]:
         types: Dict[str, str] = {}
         parameters = function_node.child_by_field_name("parameters")
@@ -454,6 +701,219 @@ class RustParser:
                         return "::".join(parts)
         return None
 
+    # ---- what a function returns, takes, and binds: the facts the resolver types `v.m()` from (see rust_resolver)
+    #
+    # A type descriptor is a type name (`"Ctx"`, seen through references and Box/Rc/Arc), or a list: `["tuple", [..]]`,
+    # `["option", d]`, `["result", ok]`, `["vec", elem]` (`Vec<T>`, `[T; N]`, `&[T]`), `["fn", [params]]` (an `Fn(..)` bound).
+    # `None` is a type that cannot be read here: a generic parameter, `impl` of a trait, anything else.
+
+    def _record_function(self, node: Node, qualified: str, owner_type: Optional[str], is_method: bool, body: Node) -> None:
+        generics = self._generics(node)
+
+        def desc(item: Optional[Node]):
+            return self._desc(item, generics, owner_type)
+
+        params = []
+        bindings: List[dict] = []
+        parameters = node.child_by_field_name("parameters")
+        for child in (parameters.children if parameters is not None else []):
+            if child.type == "parameter":
+                params.append(desc(child.child_by_field_name("type")))
+                name = self._name_of(child.child_by_field_name("pattern"))
+                if name:
+                    bindings.append({"name": name, "type": desc(child.child_by_field_name("type")), "source": None, "pick": []})
+        self._bindings(body, bindings, desc)
+        self._facts["fns"].append({
+            "qualified": qualified, "method": is_method, "returns": desc(node.child_by_field_name("return_type")),
+            "params": params, "bindings": bindings,
+        })
+
+    def _generics(self, node: Node) -> Dict[str, object]:
+        """Each generic parameter of a function: its `Fn(..)` signature when its bound is one, else None."""
+        names: List[Tuple[str, Optional[Node]]] = []
+        parameters = node.child_by_field_name("type_parameters")
+        for item in (parameters.children if parameters is not None else []):
+            if item.type == "constrained_type_parameter":
+                left = item.child_by_field_name("left")
+                if left is not None:
+                    names.append((left.text.decode("utf8"), item.child_by_field_name("bounds")))
+            elif item.type == "type_identifier":
+                names.append((item.text.decode("utf8"), None))
+        where = next((c for c in node.children if c.type == "where_clause"), None)
+        for item in (where.children if where is not None else []):
+            if item.type == "where_predicate":
+                left = item.child_by_field_name("left")
+                if left is not None and left.type == "type_identifier":
+                    names.append((left.text.decode("utf8"), item.child_by_field_name("bounds")))
+        generics: Dict[str, object] = {name: None for name, _ in names}
+        for name, bounds in names:
+            signature = next((c for c in bounds.children if c.type == "function_type"), None) if bounds is not None else None
+            if signature is not None:
+                generics[name] = self._desc(signature, generics, None)
+        return generics
+
+    def _desc(self, node: Optional[Node], generics: Dict[str, object], owner: Optional[str]):
+        if node is None:
+            return None
+        kind = node.type
+        if kind in ("reference_type", "pointer_type"):
+            return self._desc(node.child_by_field_name("type"), generics, owner)
+        if kind == "tuple_type":
+            items = [self._desc(c, generics, owner) for c in node.children if c.is_named]
+            return ["tuple", items] if items else None  # (the unit type `()` has no items)
+        if kind in ("array_type", "slice_type"):
+            element = next((c for c in node.children if c.is_named), None)
+            return ["vec", self._desc(element, generics, owner)]
+        if kind == "generic_type":
+            base = self._type_name(node.child_by_field_name("type"))
+            arguments = node.child_by_field_name("type_arguments")
+            inner = [c for c in (arguments.children if arguments is not None else []) if c.is_named and c.type != "lifetime"]
+            first = self._desc(inner[0], generics, owner) if inner else None
+            if base == "Option":
+                return ["option", first]
+            if base == "Result":
+                return ["result", first]
+            if base == "Vec":
+                return ["vec", first]
+            if base in _WRAPPERS:  # Box, Rc, Arc, RefCell: seen through, as a declared type is
+                return first
+            return self._type_path(node) or None
+        if kind == "type_identifier":
+            name = node.text.decode("utf8")
+            if name in generics:
+                return generics[name]
+            if name == "Self":
+                return owner
+            return name
+        if kind == "scoped_type_identifier":
+            return self._type_path(node) or None
+        if kind in ("abstract_type", "dynamic_type"):
+            signature = next((c for c in node.children if c.type == "function_type"), None)
+            return self._desc(signature, generics, owner) if signature is not None else None
+        if kind == "function_type":
+            parameters = next((c for c in node.children if c.type == "parameters"), None)
+            items = [self._desc(c, generics, owner) for c in (parameters.children if parameters is not None else []) if c.is_named]
+            return ["fn", items]
+        return None
+
+    def _bindings(self, node: Node, out: List[dict], desc) -> None:
+        """Every local whose type a call on it may need: `let`, `if let`/`while let`, `match` arms, `let .. else`, `for`, and
+        an untyped closure parameter of a call's closure argument. Each is `{name, source, pick}` (its type comes from the
+        source's type, picked apart by `pick`) or `{name, type}` (written out)."""
+        for child in node.children:
+            if child.type in _NESTED_ITEMS:
+                continue
+            kind = child.type
+            if kind == "let_declaration":
+                self._let_bindings(child, out, desc)
+            elif kind == "let_condition":
+                self._pattern_bindings(child.child_by_field_name("pattern"), child.child_by_field_name("value"), out)
+            elif kind == "match_expression":
+                self._match_bindings(child, out)
+            elif kind == "for_expression":
+                name = self._name_of(child.child_by_field_name("pattern"))
+                source = self._source_of(child.child_by_field_name("value"))
+                if name and source is not None:
+                    out.append({"name": name, "source": source, "pick": [["inner"]]})
+            elif kind == "call_expression":
+                self._closure_bindings(child, out, desc)
+            self._bindings(child, out, desc)
+
+    def _let_bindings(self, node: Node, out: List[dict], desc) -> None:
+        pattern = node.child_by_field_name("pattern")
+        declared = node.child_by_field_name("type")
+        if declared is not None:
+            name = self._name_of(pattern)
+            if name:
+                out.append({"name": name, "type": desc(declared), "source": None, "pick": []})
+            return
+        self._pattern_bindings(pattern, node.child_by_field_name("value"), out)
+
+    def _pattern_bindings(self, pattern: Optional[Node], value: Optional[Node], out: List[dict]) -> None:
+        source = self._source_of(value)
+        if pattern is None or source is None:
+            return
+        name = self._name_of(pattern)
+        if name:
+            out.append({"name": name, "source": source, "pick": []})
+        elif pattern.type == "tuple_pattern":
+            for index, item in enumerate(c for c in pattern.children if c.is_named):
+                item_name = self._name_of(item)
+                if item_name:
+                    out.append({"name": item_name, "source": source, "pick": [["tuple", index]]})
+        elif pattern.type == "tuple_struct_pattern":
+            named = [c for c in pattern.children if c.is_named]
+            if len(named) == 2 and named[0].type == "identifier" and named[0].text in (b"Some", b"Ok"):
+                inner = self._name_of(named[1])
+                if inner:
+                    out.append({"name": inner, "source": source, "pick": [["inner"]]})
+
+    def _match_bindings(self, node: Node, out: List[dict]) -> None:
+        value = node.child_by_field_name("value")
+        if value is None:
+            value = next((c for c in node.children if c.is_named and c.type != "match_block"), None)
+        for block in node.children:
+            if block.type != "match_block":
+                continue
+            for arm in block.children:
+                if arm.type != "match_arm":
+                    continue
+                pattern = next((c for c in arm.children if c.type == "match_pattern"), None)
+                inner = next((c for c in (pattern.children if pattern is not None else []) if c.is_named), None)
+                self._pattern_bindings(inner, value, out)
+
+    def _closure_bindings(self, call: Node, out: List[dict], desc) -> None:
+        """The parameters of a closure written as an argument: their types are the callee's `Fn(..)` parameter, which the
+        resolver reads once it knows the callee; a typed parameter is written out."""
+        arguments = call.child_by_field_name("arguments")
+        ref = self._call(call)
+        if arguments is None or ref is None:
+            return
+        named = [c for c in arguments.children if c.is_named]
+        for position, argument in enumerate(named):
+            if argument.type != "closure_expression":
+                continue
+            parameters = next((c for c in argument.children if c.type == "closure_parameters"), None)
+            if parameters is None:
+                continue
+            source = {"call": {"receiver": ref.receiver, "name": ref.name, "kind": ref.kind}, "param": position}
+            for index, item in enumerate(c for c in parameters.children if c.is_named):
+                if item.type == "parameter":
+                    name = self._name_of(item.child_by_field_name("pattern"))
+                    if name:
+                        out.append({"name": name, "type": desc(item.child_by_field_name("type")), "source": None, "pick": []})
+                    continue
+                name = self._name_of(item)
+                if name:
+                    out.append({"name": name, "source": source, "pick": [["fn_arg", index]]})
+
+    def _source_of(self, value: Optional[Node]) -> Optional[dict]:
+        """What a value is, for the resolver: a call (its callee's return type) or a plain name (its type in the function)."""
+        while value is not None and value.type in ("try_expression", "parenthesized_expression", "await_expression"):
+            value = next((c for c in value.children if c.is_named), None)
+        if value is not None and value.type == "reference_expression":
+            value = next((c for c in value.children if c.is_named and c.type != "mutable_specifier"), None)
+        if value is None:
+            return None
+        if value.type == "identifier":
+            return {"name": value.text.decode("utf8")}
+        if value.type == "call_expression":
+            ref = self._call(value)
+            if ref is not None:
+                return {"call": {"receiver": ref.receiver, "name": ref.name, "kind": ref.kind}}
+        return None
+
+    @staticmethod
+    def _name_of(node: Optional[Node]) -> Optional[str]:
+        if node is None:
+            return None
+        if node.type == "identifier":
+            return node.text.decode("utf8")
+        if node.type == "mut_pattern":
+            inner = next((c for c in node.children if c.type == "identifier"), None)
+            return inner.text.decode("utf8") if inner is not None else None
+        return None
+
     # ---- calls
 
     def _collect_calls(self, node: Node, calls: List[RawCall], depth: int) -> None:
@@ -480,7 +940,8 @@ class RustParser:
                 return None
         text = node.text.decode("utf8")
         if function.type == "identifier":
-            return RawCall(receiver=None, name=function.text.decode("utf8"), text=text)
+            receiver = LOCAL_RECEIVER if node.id in getattr(self, "_local_calls", ()) else None
+            return RawCall(receiver=receiver, name=function.text.decode("utf8"), text=text)
         if function.type == "scoped_identifier":
             parts = self._path_parts(function)
             if len(parts) < 2:

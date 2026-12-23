@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 from drspec.contracts.schema import Contract, Invariant, Criticality, OnFail
 from drspec.learning.patterns import ExtractedPattern, PatternType
@@ -256,34 +256,3 @@ def strengthen_contract(
         )
 
     return result
-
-
-def apply_strengthening(
-    contract: Contract,
-    strengthening: ContractStrengthening,
-    add_new_invariants: bool = False,
-) -> Tuple[Contract, float]:
-    """Apply strengthening to a contract.
-
-    Args:
-        contract: The contract to strengthen.
-        strengthening: The strengthening suggestions.
-        add_new_invariants: Whether to add new invariants.
-
-    Returns:
-        Tuple of (updated_contract, new_confidence_score).
-    """
-    new_invariants = list(contract.invariants)
-
-    if add_new_invariants:
-        for suggestion in strengthening.new_invariants:
-            new_invariants.append(suggestion.to_invariant())
-
-    updated = Contract(
-        function_signature=contract.function_signature,
-        intent_summary=contract.intent_summary,
-        invariants=new_invariants,
-        io_examples=contract.io_examples,
-    )
-
-    return updated, strengthening.confidence_boost

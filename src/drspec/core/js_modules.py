@@ -205,10 +205,3 @@ def resolve_module(from_file: str, spec: str, known: Set[str], config: Optional[
                         return found
             return None
     return None
-
-
-def is_external(spec: str, resolved: Optional[str], config: Optional[JsConfig] = None) -> bool:
-    """Whether an unresolved import names a package outside the project, as opposed to a project file that is missing."""
-    if resolved is not None or not spec:
-        return False
-    return not spec.startswith((".", "/"))

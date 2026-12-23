@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import time
 from pathlib import Path
@@ -12,7 +13,10 @@ import typer
 
 from drspec import __version__
 from drspec.core import tracing
-from drspec.cli.output import error_response, output, success_response
+from drspec.cli.output import FORMATS, error_response, output, success_response
+
+#: The last line of the help of the root and of every command: how the default output is read.
+HINT = "Output is compact by default (read it: drspec legend; plain text: drspec --format text <command>)."
 
 # Global state for CLI options
 class CLIContext:
@@ -50,6 +54,7 @@ _COMMANDS: dict[str, tuple[str, str, Optional[str]]] = {
     "vision": ("vision", "app", None),
     "worker": ("worker", "app", None),
     "trace": ("trace", "app", None),
+    "legend": ("legend", "legend_command", "Print how to read the compact output (the legend the MCP server sends), for a reader with no MCP instructions"),
 }
 
 
@@ -71,7 +76,17 @@ def _load_command(name: str) -> click.Command:
         holder.add_typer(target, name=name)
     else:
         holder.command(name=name, help=help_text)(target)
-    return get_command(holder).commands[name]  # type: ignore[attr-defined]
+    return _with_hint(get_command(holder).commands[name])  # type: ignore[attr-defined]
+
+
+def _with_hint(command: click.Command) -> click.Command:
+    """The help of a command, and of the commands under it, ends with the line that says how the default output is read."""
+    if HINT not in (command.epilog or ""):
+        command.epilog = f"{command.epilog}\n\n{HINT}" if command.epilog else HINT
+    if isinstance(command, click.Group):
+        for sub in command.commands.values():
+            _with_hint(sub)
+    return command
 
 
 class _LazyCommands(typer.core.TyperGroup):
@@ -91,6 +106,7 @@ class _LazyCommands(typer.core.TyperGroup):
 app = typer.Typer(
     name="drspec",
     help="AI-powered design-by-contract specification tool for runtime verification",
+    epilog=HINT,
     no_args_is_help=True,
     cls=_LazyCommands,
 )
@@ -117,7 +133,12 @@ def main(
     json_output: bool = typer.Option(
         False,
         "--json/--no-json",
-        help="Output compact JSON instead of the default labeled plain text — for scripts/automation.",
+        help="Output the JSON document (the same as --format json) — for scripts/automation.",
+    ),
+    output_format: Optional[str] = typer.Option(
+        None,
+        "--format",
+        help="How to print the answer: compact (the shorter of the compact form and the labelled text; the default), text (labelled text) or json. Beats DRSPEC_FORMAT and the output.format setting.",
     ),
     db_path: Optional[Path] = typer.Option(
         None,
@@ -137,16 +158,29 @@ def main(
 ) -> None:
     """DrSpec - AI-powered design-by-contract specification tool.
 
-    Commands output labeled plain text by default; use --json for
-    machine-parseable output.
+    Commands print the compact form by default (the shorter of it and the
+    labeled text; `drspec legend` says how to read it). Put --format before the
+    command: `drspec --format text <command>` for the labeled text; `drspec --json
+    <command>` (or --format json) for the JSON document.
     """
+    chosen = output_format.strip().lower() if output_format else None
+    if chosen is not None and chosen not in FORMATS:
+        raise typer.BadParameter(f"must be text, compact or json, got {output_format!r}", param_hint="--format")
+    environment = os.environ.get("DRSPEC_FORMAT", "").strip().lower()
+    if environment and environment not in FORMATS:
+        raise typer.BadParameter(f"DRSPEC_FORMAT must be text, compact or json, got {os.environ['DRSPEC_FORMAT']!r}")
     ctx_data.json_output = json_output
     ctx_data.db_path = db_path
 
     ctx.ensure_object(dict)
     ctx.obj["json_output"] = ctx_data.json_output
     ctx.obj["db_path"] = ctx_data.db_path
+    ctx.obj["format"] = chosen
 
+    from drspec.core.settings import problems_of  # (the settings file is read on every command: a line that does not parse is said, on stderr)
+
+    for message in problems_of(db_path or Path.cwd() / "_drspec" / "contracts.db"):
+        typer.echo(f"warning: {message}", err=True)
     _start_command_trace(ctx, db_path, trace_all, trace_level)
 
 

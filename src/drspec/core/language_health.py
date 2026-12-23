@@ -164,10 +164,6 @@ def language_health(conn: duckdb.DuckDBPyConnection, key: str) -> Dict[str, Any]
     return health
 
 
-def cpp_health(conn: duckdb.DuckDBPyConnection) -> Dict[str, Any]:
-    return language_health(conn, "cpp")
-
-
 def language_blocks(conn: duckdb.DuckDBPyConnection) -> Dict[str, Dict[str, Any]]:
     """The health block of every language the project has files of, by family key."""
     blocks = {}

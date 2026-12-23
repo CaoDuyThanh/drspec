@@ -167,13 +167,7 @@ class CppParser:
             result.suspected_names[line] = f"{use} (a function defined by a macro)"
         result.suspected_losses.sort()
         if result.suspected_losses:
-            result.suspected_names = {
-                **self._names_of_losses(
-                    original,
-                    [line for line in result.suspected_losses if line not in result.suspected_names],
-                ),
-                **result.suspected_names,
-            }
+            result.suspected_names = {**self._names_of_losses(original, [loss for loss in result.suspected_losses if loss not in result.suspected_names]), **result.suspected_names}
             if c_mode:
                 # A struct, union or enum of C holds no function: its head in an error region loses nothing a user could
                 # search for (the error itself is still reported).
@@ -2049,21 +2043,6 @@ class CppParser:
                 found.append(target.text.decode("utf8").strip('"'))
         return found
 
-    _TYPE_NOISE = re.compile(r"\b(?:const|volatile|struct|class|union|enum|typename|static|extern|mutable|register|constexpr)\b")
-    _TEMPLATE_ARGS = re.compile(r"<[^<>]*>")
-
-    def _clean_type(self, text: str) -> Optional[str]:
-        """A type as written, reduced to the name of the class it refers to: `const math::Calc&` -> `math::Calc`.
-        `None` for `auto`, built-in types and anything that is not a plain, possibly qualified, name."""
-        previous = None
-        while previous != text:
-            previous, text = text, self._TEMPLATE_ARGS.sub("", text)
-        text = self._TYPE_NOISE.sub("", text)
-        text = "".join(text.replace("&", " ").replace("*", " ").split())
-        if not text or text == "auto" or not re.fullmatch(r"(?:::)?[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*", text):
-            return None
-        return None if text in _CPP_BUILTIN_TYPES else text
-
     def _declarator_name(self, node: Node) -> Optional[str]:
         stack = [node]
         while stack:
@@ -2114,7 +2093,10 @@ class CppParser:
                     continue
                 name_node = parameter.child_by_field_name("declarator")
                 name = self._declarator_name(name_node) if name_node is not None else None
-                cleaned = self._variable_type(parameter.child_by_field_name("type"), name_node)
+                type_node = parameter.child_by_field_name("type")
+                cleaned = self._variable_type(type_node, name_node)
+                if name and cleaned is None and type_node is not None and type_node.type == "placeholder_type_specifier":
+                    cleaned = "auto"  # `auto& x`: the type is not guessed, it is marked, and the resolver reads the mark as unknown
                 if name and cleaned and (not keep_existing or name not in types):
                     types[name] = cleaned
 
@@ -2383,7 +2365,3 @@ class CppParser:
         name_imports.append(
             RawNameImport(module_path=scope_node.text.decode("utf8"), name=name_node.text.decode("utf8"))
         )
-
-
-def hello_world():
-    print('something is here')

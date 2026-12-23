@@ -66,3 +66,5 @@ class TestTheStartingPoint:
         state = _state(project)
         assert not [function_id for function_id in state["artifacts"] if function_id.startswith("m.h::")]
         assert sorted(_callees(state)) == ["M::keep", "M::work"]
+
+

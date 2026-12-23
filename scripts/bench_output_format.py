@@ -167,12 +167,38 @@ def _value(text: str) -> Any:
         return text
 
 
-def canonical(payload: Any) -> Any:
-    """What a decoder gives back: the payload with signatures clipped and its record lists grouped by file, as `render_text` prints them."""
-    payload = clipped(payload)
+def _compact_view(payload: Any) -> Any:
+    """What the compact form keeps of a payload, as a decoder gives it back: the top-level fields the encoder writes (`_unwritten_top` leaves
+    out the rest), and in each function record the fields that are not at their default (an absent field is its default)."""
     if not isinstance(payload, dict):
         return payload
-    return {key: ([record for _file, group in _groups(value) for record in group] if _is_records(value) else value) for key, value in payload.items()}
+    return {key: _strip_records(value) for key, value in payload.items() if not product.is_default_top(key, value, payload)}
+
+
+def _strip_records(value: Any) -> Any:
+    if _is_records(value):
+        return [_strip_record(record) for _file, group in _groups(value) for record in group]
+    if isinstance(value, list):
+        return [_strip_records(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _strip_records(item) for key, item in value.items()}
+    return value
+
+
+def _strip_record(record: Any) -> Any:
+    if not (isinstance(record, dict) and "function_id" in record):
+        return record
+    out = {key: item for key, item in record.items() if not (key in DEFAULTS and product._same(item, DEFAULTS[key]))}
+    file_path, function_id = record.get("file_path"), record["function_id"]
+    if "function_name" not in out and isinstance(file_path, str) and function_id.startswith(file_path + "::"):
+        out["function_name"] = _name_of(function_id[len(file_path) + 2 :])  # (a name the id spells is not written: the decoder takes it from the id)
+    return out
+
+
+def canonical(payload: Any) -> Any:
+    """What a decoder gives back: the payload with signatures clipped, the fields the compact form leaves out removed (`_compact_view`), and
+    its record lists grouped by file, as `render_text` prints them."""
+    return _compact_view(clipped(payload))
 
 
 class _Aliases:
@@ -456,9 +482,9 @@ def _decode_record(row: str, fields: list, file_path: str, names: dict, constant
             record[field] = constants[field]
         elif field == "function_name":
             record[field] = _name_of(tail)
-        elif field in DEFAULTS:
-            record[field] = DEFAULTS[field]
-    return record
+    if "function_id" in record and "function_name" not in record:
+        record["function_name"] = _name_of(tail)  # (the encoder leaves a name out when the id spells it: that is the only reason it is absent)
+    return record  # (a field at its default is not written, and an absent field is its default: the record does not get it back)
 
 
 def function_id_of(printed: str, file_path: str, names: Optional[dict] = None) -> str:
@@ -575,8 +601,10 @@ def render_all(results: list) -> list:
 
 
 def check_lossless(results: list, rendered: list) -> list:
-    """The problems found (empty when every result round-trips): B and C decode to the payload with clipped signatures, and the text
-    of that payload is today's text; B whole decodes to the payload itself; D expands to today's text."""
+    """The problems found (empty when every result round-trips). The reader's view of a payload is `canonical` / `canonical_whole`: the
+    fields at their default (`TOP_DEFAULTS`, `DEFAULTS`, the name and file the id spells) are absent, the same table the writer drops by.
+    B and C decode to that view with clipped signatures and print like it; B whole decodes to the whole view and prints like it; D
+    expands to today's text."""
     from drspec import mcp_server
 
     problems = []
@@ -590,8 +618,8 @@ def check_lossless(results: list, rendered: list) -> list:
                 problems.append(f"{number}: {name} does not print as the payload does")
         if decode(formats["B whole"]) != canonical_whole(payload):
             problems.append(f"{number}: B whole does not decode to the payload")
-        elif mcp_server._render_tool_result(decode(formats["B whole"]), None) != result["text"]:
-            problems.append(f"{number}: B whole does not print as format A")
+        elif mcp_server._render_tool_result(decode(formats["B whole"]), None) != mcp_server._render_tool_result(canonical_whole(payload), None):
+            problems.append(f"{number}: B whole does not print as the reader's view of the payload")
         body = formats["D"][formats["D"].index("\n") + 1:] if formats["D"].startswith("~D ") else formats["D"]
         if (expand_dictionary(body, formats["_entries"]) if formats["_entries"] else body) != result["text"]:  # (before the first dictionary the text is A as it is)
             problems.append(f"{number}: D does not expand to format A")
@@ -599,10 +627,8 @@ def check_lossless(results: list, rendered: list) -> list:
 
 
 def canonical_whole(payload: Any) -> Any:
-    """The payload as a decoder gives it with no clipping: record lists grouped by file, as `render_text` prints them."""
-    if not isinstance(payload, dict):
-        return payload
-    return {key: ([record for _file, group in _groups(value) for record in group] if _is_records(value) else value) for key, value in payload.items()}
+    """The payload as a decoder gives it with no clipping: the compact form's view of it (`_compact_view`)."""
+    return _compact_view(payload)
 
 
 def table(results: list, rendered: list) -> str:
@@ -685,10 +711,6 @@ def _small(results: list, rendered: list, kind) -> list:
 
 def _records(payload: dict, *keys: str) -> list:
     return [record for key in keys for record in payload.get(key, []) if isinstance(record, dict)]
-
-
-def _short_path(path: str) -> bool:
-    return not path.startswith("tests/")
 
 
 def make_questions(results: list, rendered: list) -> list:

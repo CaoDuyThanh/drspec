@@ -550,16 +550,11 @@ class _World:
         self.servers = []  # the IPC servers `run_worker` made
         self.events = []  # what happened, in order, for the tests of an order (a batch, an exit)
         self.settings = _settings()
-        def no_op(*args, **kwargs):
-            return None
-        def patch(name, value):
-            monkeypatch.setattr(staleness_worker, name, value)
+        no_op = lambda *args, **kwargs: None  # noqa: E731
+        patch = lambda name, value: monkeypatch.setattr(staleness_worker, name, value)  # noqa: E731
         patch("time", self.clock)
         patch("acquire_singleton", self._acquire)
-        def release_singleton(db_path):
-            self.released.append(db_path)
-            self.events.append("exit")
-        patch("release_singleton", release_singleton)
+        patch("release_singleton", lambda db_path: (self.released.append(db_path), self.events.append("exit")))
         for name in ("sweep_orphaned_staging", "ensure_embedding_layout", "ensure_fk_layout", "ensure_identity_layout",
                      "clear_startup_error", "init_schema", "requeue_for_new_facts", "requeue_outdated_partial_files"):
             patch(name, no_op)

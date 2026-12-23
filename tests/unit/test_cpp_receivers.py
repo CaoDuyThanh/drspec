@@ -268,8 +268,9 @@ class TestTheIndexAfterAnEdit:
         finally:
             conn.close()
 
-    def test_an_index_made_by_the_parser_of_version_8_is_read_again_and_one_of_version_9_is_not(self):
-        """Raised to 9 when the type aliases of a file (`using X = Base<Arg>;`, `typedef Base<Arg> X;`) are recorded, so a base or a variable
+    def test_an_index_made_by_the_parser_of_version_8_is_read_again_and_the_current_one_is_not(self):
+        """Raised to 10 when a function declared with more than one parameter list (an overload) has no return type recorded, so a call that
+        returns it is not typed: the C++ files are read again once. Raised to 9 when the type aliases of a file (`using X = Base<Arg>;`, `typedef Base<Arg> X;`) are recorded, so a base or a variable
         that is an alias resolves. Raised to 8 when a struct named by a scope or template arguments (`template<> struct Node<X>::Impl`) is recorded with its
         members, and the files that lost functions to a destructor named `A<X>::~A<X>` or an argument alone on its line are read whole: the C++
         files of an index made before are queued once at the worker's start, and not again. In memory, no scan."""
@@ -281,13 +282,13 @@ class TestTheIndexAfterAnEdit:
         try:
             init_schema(conn)
             conn.execute("INSERT INTO scanned_files (file_path, mtime, size) VALUES ('a.cpp', 1.0, 10), ('b.h', 1.0, 10), ('c.py', 1.0, 10)")
-            assert facts_version.FACTS_VERSION["cpp"] == "9"
+            assert facts_version.FACTS_VERSION["cpp"] == "11"
             conn.execute("INSERT INTO config (key, value) VALUES ('scan:facts:cpp', '8')")  # what a worker of the earlier parser left
             assert facts_version.requeue_for_new_facts(conn) >= 2
             assert {"a.cpp", "b.h"} <= set(list_staleness_queue(conn)) and "c.py" not in list_staleness_queue(conn)
-            assert conn.execute("SELECT value FROM config WHERE key = 'scan:facts:cpp'").fetchone()[0] == "9"
+            assert conn.execute("SELECT value FROM config WHERE key = 'scan:facts:cpp'").fetchone()[0] == "11"
             conn.execute("DELETE FROM staleness_queue")
-            assert facts_version.requeue_for_new_facts(conn) == 0 and list_staleness_queue(conn) == []  # version 9 is not read again
+            assert facts_version.requeue_for_new_facts(conn) == 0 and list_staleness_queue(conn) == []  # the current version is not read again
         finally:
             conn.close()
 

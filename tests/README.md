@@ -46,10 +46,11 @@ behind. Two things hold it, for every test, in every tier:
   (`OutsideAccess`, a `PermissionError`) and the test FAILS, naming the first path and the call. The folders above the area may be looked
   at (`stat`). Only THIS session's `basetemp` is allowed, not every `pytest-of-<user>` folder. A relative name given with `dir_fd` (what
   `shutil.rmtree` does) is resolved against the open folder, not the current directory. `DRSPEC_GUARD_STACK=1` prints who asked.
-- **Nothing is hidden**: two things are answered, not refused, and every run prints how many (`outside guard: what it answered or left
+- **Nothing is hidden**: three things are answered, not refused, and every run prints how many (`outside guard: what it answered or left
   unrecorded`): a project marker looked for above the area (`.git`, `pyproject.toml`, `_drspec`, `pytest.ini`, ... made by `init`'s walk up from
   `tmp_path`) is answered "absent" whatever the machine has there, and what a third-party library reads while it is being imported
-  (`requests`, `onnxruntime`) is left unrecorded and counted by library. The text of an `ATTACH` inside SQL is out of the guard's sight (it
+  (`requests`, `onnxruntime`) is left unrecorded and counted by library, and what `coverage`'s tracer looks at to decide whether to measure a
+  file (the Python's install folders and every folder above them) is left unrecorded and counted. The text of an `ATTACH` inside SQL is out of the guard's sight (it
   sees the path given to `connect`).
 - A test that needs a real thing outside says so with `@pytest.mark.outside(reason=...)`; the run lists those tests. **Today: 0.**
 
@@ -150,3 +151,4 @@ To add a pattern: add it to `PATTERNS` and the regex table in the detector, add 
 | no-assert | a `test_` function without assert/raises | assert what it is for, or delete it with the reason |
 | local-copy-of-product-code | a non-test function of more than 8 statements with the name of a function in `src/drspec`; a comment saying 'local copy' / 'copy of the product' | import the product's function and test that; if a test fails, the copy had drifted: report the difference |
 | real-time-assert | `wait4`, `getrusage`, `/proc/`, `process_time`, `perf_counter`, `tracemalloc`, an assert on elapsed time | a count, `FakeTime` or a fake size. Time budgets REPORT slow tests; a test never fails because of time |
+

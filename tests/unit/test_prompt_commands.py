@@ -102,6 +102,8 @@ def parse_error(root: click.Command, argv: List[str]) -> Optional[str]:
     except click.MissingParameter as error:
         return None if _names_only(root, argv) else f"{type(error).__name__}: {error.format_message()}"
     except click.UsageError as error:
+        if type(error).__name__ == "NoArgsIsHelpError":
+            return None  # a group named alone prints its help: Click 8.2 raises this where an older Click just exits
         return f"{type(error).__name__}: {error.format_message()}"
     return None
 

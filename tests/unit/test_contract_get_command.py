@@ -106,6 +106,9 @@ class TestFindSimilarFunctions:
         _function(memory, "src/utils.py::helper_function", "helper_function", code_hash="hash1")
         _function(memory, "src/other.py::helper", "helper", code_hash="hash2")
         _function(memory, "src/main.py::main", "main", code_hash="hash3")
+        # only functions that have a contract are suggested by `contract get`
+        for function_id in ("src/utils.py::helper_function", "src/other.py::helper"):
+            insert_contract(memory, function_id, _contract("def f():", "a helper", []), 0.8)
 
         suggestions = find_similar_functions(memory, "src/missing.py::helper")
 
@@ -114,6 +117,7 @@ class TestFindSimilarFunctions:
 
     def test_find_similar_by_path(self, memory):
         _function(memory, "src/payments/process.py::process_payment", "process_payment", code_hash="hash1")
+        insert_contract(memory, "src/payments/process.py::process_payment", _contract("def process_payment():", "pays", []), 0.8)
 
         # no name match ("other_func" is in no function name), so this exercises the path-based fallback: the same file
         suggestions = find_similar_functions(memory, "src/payments/process.py::other_func")
@@ -126,6 +130,7 @@ class TestFindSimilarFunctions:
     def test_find_similar_respects_limit(self, memory):
         for i in range(10):
             _function(memory, f"src/module{i}.py::helper{i}", f"helper{i}", code_hash=f"hash{i}")
+            insert_contract(memory, f"src/module{i}.py::helper{i}", _contract(f"def helper{i}():", "helps", []), 0.8)
 
         suggestions = find_similar_functions(memory, "src/x.py::helper", limit=3)
 
@@ -182,9 +187,10 @@ class TestContractGetCommand:
         assert len(response["data"]["contract"]["invariants"]) == 1
 
     def test_get_contract_with_suggestions(self, project):
-        # artifacts only, no contracts, so lookup must fall back to suggestions
+        # the function that is missing a contract is not suggested; the similar one that has a contract is
         _function(project, "src/utils.py::process_data", "process_data", code_hash="hash1")
         _function(project, "src/other.py::process", "process", code_hash="hash2")
+        insert_contract(project, "src/other.py::process", _contract("def process():", "processes", []), 0.8)
 
         result, response = _get("src/missing.py::process")
 

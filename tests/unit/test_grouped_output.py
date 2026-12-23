@@ -73,18 +73,18 @@ class TestSearch:
     def test_a_method_shows_its_class(self, project):
         assert "ID: K.alpha_method#" in _text(project, "search", "alpha_method")
 
-    def test_json_is_unchanged(self, project):
+    def test_json_keeps_its_keys_and_adds_the_span(self, project):
         result = project.invoke(app, ["--json", "search", "alpha", "--code-only"])
         data = json.loads(result.output)["data"]
         first = data["matches"][0]
-        assert set(first) == {"function_id", "function_name", "file_path", "language", "status", "signature", "possibly_stale"}
+        assert set(first) == {"function_id", "function_name", "file_path", "language", "status", "signature", "possibly_stale", "start_line", "end_line"}
         default = json.loads(project.invoke(app, ["--json", "search", "alpha"]).output)["data"]["matches"][0]
         assert default == first  # documents are off by default, so the default listing is the old one
         assert first["function_id"] == fid("a.py", "alpha")
 
     def test_one_match_per_file_is_not_longer_than_a_group_line_more(self, project):
         grouped = _text(project, "search", "beta")
-        assert grouped.count("\n") <= 12
+        assert grouped.count("\n") <= 13  # (the one function row has its `Lines:` line too)
 
 
 class TestOtherListings:

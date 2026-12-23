@@ -99,7 +99,7 @@ class TestInitWithIDE:
     def test_init_with_multiple_ides(self, tmp_path):
         tmpdir = str(tmp_path)
         with runner.isolated_filesystem(temp_dir=tmpdir):
-            result = runner.invoke(app, ["--json",
+            result = runner.invoke(app, ["--json", 
                 "init", "--project-root", str(Path.cwd()),
                 "--ide", "cursor",
                 "--ide", "claude-code",
@@ -163,7 +163,7 @@ class TestInitNonInteractive:
     def test_init_non_interactive_with_ide_flag(self, tmp_path):
         tmpdir = str(tmp_path)
         with runner.isolated_filesystem(temp_dir=tmpdir):
-            result = runner.invoke(app, ["--json",
+            result = runner.invoke(app, ["--json", 
                 "init", "--project-root", str(Path.cwd()),
                 "--non-interactive",
                 "--ide", "cursor",

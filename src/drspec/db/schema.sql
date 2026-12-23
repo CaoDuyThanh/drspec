@@ -155,10 +155,13 @@ CREATE TABLE IF NOT EXISTS member_references (
     line INTEGER NOT NULL,
     site TEXT,                              -- the expression as written (`r.data`, `this->ok`, `count`)
     receiver TEXT,                          -- the receiver as written, for an unresolved access ('' when it is too complex)
-    written_through TEXT                    -- for the base of a chain whose last member is written: the members written through (`c.d`); NULL or '' otherwise
+    written_through TEXT,                   -- for the base of a chain whose last member is written: the members written through (`c.d`); NULL or '' otherwise
+    reason TEXT                             -- for an unresolved access (owner_class ''): why (`cpp_resolver.UNRESOLVED_REASONS`); NULL for a resolved one, and for a row of an older index
 );  -- no PRIMARY KEY: its index costs blocks when empty and time on every insert; `replace_member_references` writes one row per access
 -- An index made before `written_through` gets the column once, here (NULL for its rows until their functions are read again).
 ALTER TABLE member_references ADD COLUMN IF NOT EXISTS written_through TEXT;
+-- The reason of an unresolved access gets its column the same way: an index made before it has NULL until its functions are read again.
+ALTER TABLE member_references ADD COLUMN IF NOT EXISTS reason TEXT;
 
 -- config_keys: the leaves of the YAML config files of the project (ROS parameters and the like), one row per key: the key path
 -- joined with `/` (normalized: `avoidance/retry/count`), its line and its value (clipped). Written and removed with the file's
@@ -296,3 +299,4 @@ CREATE INDEX IF NOT EXISTS idx_reasoning_traces_function ON reasoning_traces(fun
 CREATE INDEX IF NOT EXISTS idx_reasoning_traces_agent ON reasoning_traces(agent);
 CREATE INDEX IF NOT EXISTS idx_vision_findings_function ON vision_findings(function_id);
 CREATE INDEX IF NOT EXISTS idx_vision_findings_status ON vision_findings(status);
+

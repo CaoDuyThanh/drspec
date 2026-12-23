@@ -7,10 +7,10 @@ the standard library's `ThreadingHTTPServer` with our handler, and the failure t
 
 from __future__ import annotations
 
+import http.client
 import json
 import socket
 import threading
-import urllib.request
 from http.server import ThreadingHTTPServer
 
 import pytest
@@ -150,8 +150,12 @@ class TestARealServer:
         thread = threading.Thread(target=httpd.serve_forever, daemon=True)
         thread.start()
         try:
-            with urllib.request.urlopen(f"http://{DEFAULT_HOST}:{httpd.server_port}/graph?function_id=src/app.py::main", timeout=30) as response:
-                status, body = response.status, json.loads(response.read())
+            # (`http.client`, not `urllib`: urllib builds an HTTPS context too, which reads the machine's certificate folders)
+            client = http.client.HTTPConnection(DEFAULT_HOST, httpd.server_port, timeout=30)
+            client.request("GET", "/graph?function_id=src/app.py::main")
+            response = client.getresponse()
+            status, body = response.status, json.loads(response.read())
+            client.close()
         finally:
             httpd.shutdown()
             httpd.server_close()

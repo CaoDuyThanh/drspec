@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Optional
 
 import typer
 
@@ -18,7 +19,7 @@ def strings_get_command(
     key: str = typer.Argument(..., help="The key path, joined with `/` (avoidance/timeout); the dot form (avoidance.timeout) and a leading `/` or `~/` are the same key. A key ending with `/` lists its sub-keys."),
     limit: int = typer.Option(50, "--limit", help="Maximum sites of each kind to return.", min=1),
     problems: bool = typer.Option(False, "--problems", help="List the yaml files that could not be read (otherwise only their count)."),
-    format: str = typer.Option("text", "--format", help="`text` (labelled plain text) or `json` (strict JSON, as the global --json)."),
+    format: Optional[str] = typer.Option(None, "--format", help="`compact` (the shorter of the compact form and the text: the default), `text` (labelled plain text) or `json` (strict JSON, as the global --json)."),
 ) -> None:
     """List the YAML files that set a key (with the line and the value) and the functions that read it (the line of code).
 
@@ -33,9 +34,9 @@ def strings_get_command(
         drspec strings get --problems
     """
     cli_ctx = ctx.obj or {}
-    json_output = cli_ctx.get("json_output", False) or format == "json"
-    if format not in ("text", "json"):
-        output(error_response(ErrorCode.INVALID_INPUT, f"Invalid format: {format!r}. Must be text or json."), json_output=json_output)
+    json_output = cli_ctx.get("json_output", False) or (format or "").lower() == "json"
+    if format is not None and format.lower() not in ("text", "compact", "json"):
+        output(error_response(ErrorCode.INVALID_INPUT, f"Invalid format: {format!r}. Must be text, compact or json."), json_output=json_output)
         raise typer.Exit(1)
     db_path = cli_ctx.get("db_path") or Path.cwd() / "_drspec" / "contracts.db"
     if not db_path.parent.exists() or not db_path.exists():

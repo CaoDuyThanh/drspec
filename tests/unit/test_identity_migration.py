@@ -15,6 +15,7 @@ from tests.helpers import publish as sync_scan_results
 from tests.helpers import strip_identity_hash as _strip
 from drspec.core.scanner import Scanner
 from drspec.db import get_connection, init_schema, insert_artifact
+from drspec.core.file_records import is_packed, unpack
 from drspec.db.identity_migration import (
     BACKUP_SUFFIX,
     MARKER_KEY,
@@ -295,7 +296,7 @@ class TestAgainstARealScan:
         migrated, expected = _tables(old), _tables(scanned)
         for table in ("artifacts", "contracts", "dependencies", "code_references"):
             assert migrated[table] == expected[table], table
-        assert _config(old) == {**_config(scanned), MARKER_KEY: "v1"}
+        assert _records(_config(old)) == _records({**_config(scanned), MARKER_KEY: "v1"})
 
 
 def _edge_rows(path: Path) -> dict:
@@ -315,6 +316,12 @@ def _config(path: Path) -> dict:
         return dict(connection.execute("SELECT key, value FROM config").fetchall())
     finally:
         connection.close()
+
+
+def _records(config: dict) -> dict:
+    """The config rows with the packed file records decoded: the rewrite appends `parameter_tokens` to a stored function, so the
+    same record can be written with its keys in another order."""
+    return {key: unpack(value, key[len("scan:file:"):]) if is_packed(value) else value for key, value in config.items()}
 
 
 class TestWhereItRuns:

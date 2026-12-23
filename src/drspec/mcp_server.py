@@ -49,7 +49,7 @@ import duckdb
 
 from drspec import __version__
 from drspec.core.carry_over import carry_over_record
-from drspec.core import compact_format, contract_guidance, tracing
+from drspec.core import compact_format, contract_guidance, source_view, tracing
 from drspec.core.embedding_backlog import semantic_coverage
 from drspec.core.trace_report import TraceError, trace_summary
 from drspec.worker_ipc import WorkerIPCError, get_worker_connection
@@ -71,18 +71,13 @@ from drspec.db import (
     count_artifacts,
     count_contracts,
     count_search_artifacts,
-    count_unused_artifacts,
     get_artifact,
     get_contract,
     get_contract_confidence_stats,
     get_edge_stats,
     insert_contract,
     insert_reasoning_trace,
-    list_search_file_paths,
-    list_unused_artifacts,
     only_test_caller_function_ids,
-    search_artifacts,
-    search_artifacts_semantic,
     update_artifact_status,
 )
 from drspec.db.queries import (
@@ -106,7 +101,7 @@ from drspec.learning.history import (
 
 # Reuses the CLI's own Graphify-style plain-text renderer for every
 # tool's default (non-JSON) output, rather than duplicating it.
-from drspec.cli.output import render_text, success_response
+from drspec.cli.output import render_text, success_response, text_view
 
 # Reused from the CLI modules rather than duplicated — no natural home
 # in `core/` yet (unlike `deps_get`/`find_similar_functions`, already
@@ -119,9 +114,13 @@ from drspec.core.language_health import language_blocks
 from drspec.core.declarations import declared_in, is_declaration_only
 from drspec.core.partial import partial_summary, read_with_warnings
 from drspec.core.changed_notice import add_changed_notice, take_before
+from drspec.core.path_filter import Exclusion, finish_excluded
+from drspec.core.literal_hint import add_literal_hint
+from drspec.core.search_exclusion import count_matches, file_matches, function_matches, semantic_matches, unused_candidates
 from drspec.core.index_notice import UNUSED_CAVEAT, add_index_notice, queue_if_unindexed
 from drspec.core.partial import add_callers_caveat, add_not_indexed, not_found_with_reason, partial_files, partial_function_ids, skipped_matching_pattern
-from drspec.core.live_search import InvalidPattern, known_languages, live_search, search_scope
+from drspec.core.live_search import InvalidPattern, accepted_languages, known_languages, live_search, live_search_by_function, search_scope
+from drspec.core.search_source import MAX_WITH_SOURCE, add_source
 
 # Reused, not duplicated, same reasoning as above.
 from drspec.core.ide.prompts import detect_project_root
@@ -129,16 +128,16 @@ from drspec.cli.commands.init import (
     AGENTS_FOLDER,
     DB_NAME,
     DRSPEC_FOLDER,
+    apply_gitignore,
     copy_agent_templates,
     is_initialized_database,
-    update_gitignore,
 )
 from drspec.contracts import DEFAULT_CONFIDENCE_THRESHOLD, set_confidence_threshold
 from drspec.core.resources import get_templates_path
 from drspec.db.connection import ensure_db_directory, get_connection, init_schema
 from drspec.staleness_worker import get_worker_status, stop_worker
 from drspec.cli.commands.config import setting_record
-from drspec.core.settings import SettingError, get_setting, list_settings, reset_setting, set_setting
+from drspec.core.settings import SettingError, list_settings, problems_of, reset_setting, set_setting, value_of
 from drspec.core import usage
 from drspec.core.backlog import maintenance_backlog, project_folder
 from drspec.core.staleness import stale_paths_checked
@@ -157,15 +156,15 @@ _TOOLS: list[dict[str, Any]] = [
         "description": (
             "Search drspec's local code graph for functions by name, signature, or body "
             "text, and the document sections (Markdown) of the project by title, keyword and text — "
-            "each result says kind: function or kind: section; code_only and docs_only narrow it. "
+            "each result says kind: function or kind: section; code_only and docs_only narrow it. with_source: N returns the bodies of the first N hits (max 5). "
             "drspec's primary code search and the grep replacement: a literal substring (default), a regex (regex: "
             "true), or a local-embedding similarity search (semantic: true) over the functions; with lines: true, the live text of the "
-            "indexed files, module-level lines and constants included, each match labelled with its function. Use it before "
+            "indexed files, module-level lines and constants included, each match labelled with its function. Who reads or writes a member: refs_get; who calls a function: deps_get. Use it before "
             "Bash/Grep for any code question in a drspec-scanned project."
         ),
         "inputSchema": {
             "type": "object",
-            "properties": {
+            "properties": {"exclude_path": {"type": "array", "items": {"type": "string"}, "description": "Leave out the files at these path prefixes (a glob with * or ? matches the whole path); removed from the counts too."}, "tests": {"type": "boolean", "description": "false: leave out the files the graph treats as test files."}, 
                 "pattern": {
                     "type": "string",
                     "description": "Literal substring (default), a regex (if regex=true), "
@@ -247,6 +246,25 @@ _TOOLS: list[dict[str, Any]] = [
                     "combinable with semantic/count/files_with_matches/invert_match/status.",
                     "default": False,
                 },
+                "group_by": {
+                    "type": "string",
+                    "enum": ["function"],
+                    "description": "With lines: true, one row per function that has a hit (its function_id, file_path, hits (the count) and lines "
+                    "(the line numbers), no hit text). The limit counts the functions. Hits in no function are one row per file.",
+                },
+                "with_source": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 5,
+                    "default": 0,
+                    "description": "The bodies of the first N function rows (at most 5), shaped as source_get shows a function by default: "
+                    "the whole body when it is short, else its first and last 30 lines. Function listings only.",
+                },
+                "with_text": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "With group_by: the first hit's line of each row, as text.",
+                },
                 "before_context": {
                     "type": "integer",
                     "description": "Lines of leading context before each live match (grep's -B). Implies lines=true.",
@@ -279,13 +297,14 @@ _TOOLS: list[dict[str, Any]] = [
         ),
         "inputSchema": {
             "type": "object",
-            "properties": {
+            "properties": {"exclude_path": {"type": "array", "items": {"type": "string"}, "description": "Leave out the files at these path prefixes (a glob with * or ? matches the whole path); removed from the counts too."}, "tests": {"type": "boolean", "description": "false: leave out the files the graph treats as test files."}, 
                 "symbol": {"type": "string", "description": "`Owner::member` (for example AvoidanceResult::data), or a member name alone: every class that has it is listed."},
                 "kind": {"type": "string", "enum": ["read", "write"], "description": "Only the accesses that read or that write (a `+=` or `++` is both)."},
                 "context": {"type": "integer", "description": "Lines of code around each access, inside its function.", "default": 0, "minimum": 0, "maximum": 50},
                 "limit": {"type": "integer", "description": "Maximum accesses to return (and of unresolved functions or files listed).", "default": 50, "minimum": 1},
                 "unresolved": {"type": "string", "enum": ["files", "full", "count"], "default": "files",
                                "description": "The unresolved accesses: `files` (counted by file), `full` (each function with its lines), `count` (only the numbers)."},
+                "path_prefix": {"type": "string", "description": "Only the accesses in functions of files whose path starts with this (resolved and unresolved alike); the answer says the prefix."},
             },
             "required": ["symbol"],
         },
@@ -319,10 +338,16 @@ _TOOLS: list[dict[str, Any]] = [
         ),
         "inputSchema": {
             "type": "object",
-            "properties": {
+            "properties": {"exclude_path": {"type": "array", "items": {"type": "string"}, "description": "Leave out the files at these path prefixes (a glob with * or ? matches the whole path); removed from the counts too."}, "tests": {"type": "boolean", "description": "false: leave out the files the graph treats as test files."}, 
                 "function_id": {
                     "type": "string",
                     "description": "Function ID, format: 'path/to/file.py::name#hash' as printed by search; the '#hash' may be left out when only one function in the file has that name.",
+                },
+                "context": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "default": 0,
+                    "description": "Lines of code around each call line (`at`) of a caller or callee, as `search --lines` shows them; 0: the line numbers only.",
                 },
                 "depth": {
                     "type": "integer",
@@ -356,7 +381,7 @@ _TOOLS: list[dict[str, Any]] = [
         ),
         "inputSchema": {
             "type": "object",
-            "properties": {
+            "properties": {"exclude_path": {"type": "array", "items": {"type": "string"}, "description": "Leave out the files at these path prefixes (a glob with * or ? matches the whole path); removed from the counts too."}, "tests": {"type": "boolean", "description": "false: leave out the files the graph treats as test files."}, 
                 "path_prefix": {
                     "type": "string",
                     "description": "Filter by file path prefix — e.g. exclude a known entry-point directory.",
@@ -417,16 +442,21 @@ _TOOLS: list[dict[str, Any]] = [
     {
         "name": "source_get",
         "description": (
+            "Read several functions in one call: function_ids [id, ...] (max 10). "
             "Get the stored source for a specific function (signature, body, line numbers, "
             "@invariant hints) — the drspec-native alternative to opening the file and "
-            "finding the function by hand."
+            "finding the function by hand. A body over 60 lines comes back capped (its first and last 30 lines); `full: true` stops at 200 lines (use `lines` for more)."
         ),
         "inputSchema": {
             "type": "object",
-            "properties": {
+            "properties": {"around": {"type": "string", "description": "Only the lines within `context` lines of a line that contains this text (a literal, or a regex with `regex`: true). Without `max_lines`, at most 80 lines in all."}, "context": {"type": "integer", "minimum": 0, "description": "Lines each side of a match for `around` (default 5)."}, "regex": {"type": "boolean", "description": "`around` is a regular expression."},
+                "full": {"type": "boolean", "default": False, "description": "The body up to 200 lines, lifting the 60-line cap of a call with no `lines`, `around`, `max_lines` or `signature_only`; a longer body stops at 200 (its marker names the next range for `lines`)."},
                 "function_id": {"type": "string", "description": "Format: 'path/to/file.py::name#hash' as printed by search; the '#hash' may be left out when only one function in the file has that name."},
+                "function_ids": {"type": "array", "items": {"type": "string"}, "maxItems": source_view.MAX_IDS, "description": "Several function IDs in one answer (at most 10): one entry per ID, in the given order; an ID that fails gets its own error entry. Instead of function_id."},
+                "lines": {"type": "string", "description": "Only these lines of the function, numbered as in the file: a range such as 40-80 (or one line such as 40). Outside the function: an error that names its lines."},
+                "max_lines": {"type": "integer", "minimum": 1, "description": "At most N lines: the first ceil(N/2) and the last floor(N/2), with a marker `... N lines omitted (use --lines to read them) ...` between them."},
+                "signature_only": {"type": "boolean", "default": False, "description": "The header block and the signature, no body."},
             },
-            "required": ["function_id"],
         },
     },
     {
@@ -501,7 +531,7 @@ _TOOLS: list[dict[str, Any]] = [
         "name": "init",
         "description": (
             "Bootstrap drspec in a project: create _drspec/contracts.db, copy agent "
-            "templates, set the confidence threshold, update .gitignore, and start the worker so that the project is indexed "
+            "templates, set the confidence threshold, update .gitignore (unless no_gitignore), and start the worker so that the project is indexed "
             "in the background (scan=true scans it at full speed and waits). Narrower than "
             "'drspec init' on the CLI — never touches IDE integration (Cursor/Claude Code/"
             "GitHub Copilot/Codex launcher files), which has no non-interactive, agent-facing "
@@ -527,6 +557,11 @@ _TOOLS: list[dict[str, Any]] = [
                 },
                 "no_wait": {"type": "boolean", "description": "With scan: queue the files at background priority and return at once.", "default": False},
                 "no_index": {"type": "boolean", "description": "Do not start the worker: the setup only.", "default": False},
+                "no_gitignore": {
+                    "type": "boolean",
+                    "description": "Do not touch .gitignore: the _drspec/ entry is not added (the default adds it once, and the result says so).",
+                    "default": False,
+                },
             },
             "additionalProperties": False,
         },
@@ -715,13 +750,13 @@ _TOOLS: list[dict[str, Any]] = [
 _FORMAT_SCHEMA_PROPERTY: dict[str, Any] = {
     "type": "string",
     "enum": ["text", "json", "compact"],
-    "default": "text",
+    "default": "compact",
     "description": (
-        'Output format. "text" (default) returns the same Graphify-style labeled plain '
-        'text the equivalent CLI command prints. "json" returns strict, machine-parseable '
-        'JSON instead, for callers that need to parse the result programmatically. "compact" '
-        "returns the same data in about a third fewer characters (a `~B` result; the server "
-        "instructions say how to read it); `source_get` is always returned as text."
+        'Output format. "compact" (default) returns the same data in about a third fewer characters (a `~B` result, or the plain '
+        "text when that is shorter; the server instructions say how to read it). \"text\" returns the same Graphify-style labeled "
+        "plain text the equivalent CLI command prints: ask for it when plain text is wanted. \"json\" returns strict, "
+        "machine-parseable JSON instead, for callers that need to parse the result programmatically. `source_get`: one id with no option "
+        "is its text (capped past 60 lines unless `full`); its other answers are compact unless `text` or `json` is asked."
     ),
 }
 for _tool_schema in _TOOLS:
@@ -742,6 +777,28 @@ def _db_unavailable_message(e: Exception) -> str:
         "running concurrently, this is likely transient — retry. If an old worker "
         "still holds the database, run 'drspec worker stop', then run the command again."
     )
+
+
+def _exclusion(conn: Any, arguments: dict[str, Any]) -> Any:
+    """The exclusion of a tool call: `exclude_path` (prefixes or globs) and `tests: false` (leave the test files out), decided file by
+    file before any limit (`core/path_filter.py`)."""
+    return Exclusion(conn, [p for p in (arguments.get("exclude_path") or []) if isinstance(p, str)], arguments.get("tests") is False)
+
+
+def _filtered(db_path: Path, data: Any, arguments: dict[str, Any]) -> Any:
+    """`data` without the paths `exclude_path` (a list of prefixes or globs) and `tests: false` leave out (`core/path_filter.py`): the
+    test files are the graph's own. Nothing is opened when neither is given."""
+    patterns = [p for p in (arguments.get("exclude_path") or []) if isinstance(p, str)]
+    no_tests = arguments.get("tests") is False
+    if not patterns and not no_tests:
+        return data
+    from drspec.core.path_filter import filter_answer
+
+    conn = _connect_readonly(db_path)
+    try:
+        return filter_answer(conn, data, patterns, no_tests)
+    finally:
+        conn.close()
 
 
 def _tool_search(db_path: Path, arguments: dict[str, Any]) -> tuple[Any, bool]:
@@ -766,7 +823,7 @@ def _tool_search(db_path: Path, arguments: dict[str, Any]) -> tuple[Any, bool]:
     wants_lines = bool(arguments.get("lines", False)) or wants_context
 
     language = arguments.get("language")
-    if language is not None and language not in known_languages():
+    if language is not None and language not in accepted_languages():
         return f"Unknown language: {language!r}. Known: {', '.join(sorted(known_languages()))}.", True
     docs_only = bool(arguments.get("docs_only", False))
     code_only = bool(arguments.get("code_only", False))
@@ -799,6 +856,25 @@ def _tool_search(db_path: Path, arguments: dict[str, Any]) -> tuple[Any, bool]:
             "lines/before_context/after_context/context search file contents, so "
             "invert_match/status (which filter functions) can't be combined with them."
         ), True
+    group_by = arguments.get("group_by")
+    with_text = bool(arguments.get("with_text", False))
+    if group_by is not None and group_by != "function":
+        return f"Unknown group_by: {group_by!r}. The value is function.", True
+    if group_by and not wants_lines:
+        return "group_by: function lists the functions of a line search: it needs lines: true.", True
+    if group_by and (wants_context or count or files_with_matches or semantic):
+        return "group_by: function has no hit text, so it can't be combined with before_context, after_context, context, count, files_with_matches or semantic.", True
+    if with_text and not group_by:
+        return "with_text adds the first hit's line to a group_by row: it needs group_by: function.", True
+    with_source = arguments.get("with_source", 0)
+    if isinstance(with_source, bool) or not isinstance(with_source, int) or not 0 <= with_source <= MAX_WITH_SOURCE:
+        return f"with_source is a whole number from 0 to {MAX_WITH_SOURCE}: the most bodies one search shows.", True
+    if with_source and (wants_lines or count or files_with_matches or semantic or group_by or docs_only or undocumented):
+        return (
+            "with_source shows the bodies of function rows: it can't be combined with lines, count, files_with_matches, semantic, "
+            "group_by, docs_only or undocumented."
+        ), True
+    source_note = None  # (set by the function listing when a body is left out)
 
     try:
         conn = _connect_readonly(db_path)
@@ -808,6 +884,7 @@ def _tool_search(db_path: Path, arguments: dict[str, Any]) -> tuple[Any, bool]:
     documents_on = docs_core.enabled(conn)
     with_documents = documents_on and not (code_only or semantic or count or files_with_matches or wants_lines or invert_match or arguments.get("language"))
     before = take_before(conn)  # taken before the answer's reads (see changed_notice)
+    exclusion = Exclusion(conn, [p for p in (arguments.get("exclude_path") or []) if isinstance(p, str)], arguments.get("tests") is False)
     try:
         if docs_only:
             found = docs_core.section_matches(conn, pattern, limit, status, arguments.get("path_prefix"))
@@ -823,35 +900,46 @@ def _tool_search(db_path: Path, arguments: dict[str, Any]) -> tuple[Any, bool]:
                 data["note"] = docs_core.OFF_NOTE
             return data, False
         if count:
-            total = count_search_artifacts(
-                conn, pattern, ignore_case=ignore_case, regex=regex, invert_match=invert_match,
+            total = count_matches(
+                conn, pattern, exclusion, ignore_case=ignore_case, regex=regex, invert_match=invert_match,
                 language=arguments.get("language"), path_prefix=arguments.get("path_prefix"), status=status,
             )
-            return {"pattern": pattern, "count": total, **search_scope(conn, arguments.get("language"), arguments.get("path_prefix"))}, False
+            counted = {"pattern": pattern, "count": total, **search_scope(conn, arguments.get("language"), arguments.get("path_prefix"))}
+            return finish_excluded(add_literal_hint(counted, pattern, regex, invert_match), exclusion), False
         if files_with_matches:
-            file_paths = list_search_file_paths(
-                conn, pattern, ignore_case=ignore_case, regex=regex, invert_match=invert_match,
+            file_paths = file_matches(
+                conn, pattern, exclusion, ignore_case=ignore_case, regex=regex, invert_match=invert_match,
                 language=arguments.get("language"), path_prefix=arguments.get("path_prefix"), status=status,
             )
-            return {"pattern": pattern, "files": file_paths, "file_count": len(file_paths), **search_scope(conn, arguments.get("language"), arguments.get("path_prefix"))}, False
+            listed = {"pattern": pattern, "files": file_paths, "file_count": len(file_paths), **search_scope(conn, arguments.get("language"), arguments.get("path_prefix"))}
+            return finish_excluded(add_literal_hint(listed, pattern, regex, invert_match), exclusion), False
         if wants_lines:
             try:
-                return add_index_notice(conn, live_search(
-                    conn, pattern, ignore_case=ignore_case, regex=regex,
-                    language=arguments.get("language"), path_prefix=arguments.get("path_prefix"),
-                    limit=limit, before=effective_before, after=effective_after,
-                )), False
+                if group_by:  # one row per function with a hit, counted as the files are read (`live_search_by_function`)
+                    data = add_index_notice(conn, live_search_by_function(
+                        conn, pattern, ignore_case=ignore_case, regex=regex,
+                        language=arguments.get("language"), path_prefix=arguments.get("path_prefix"),
+                        limit=limit, with_text=with_text, exclude=exclusion,
+                    ))
+                else:
+                    data = add_index_notice(conn, live_search(
+                        conn, pattern, ignore_case=ignore_case, regex=regex,
+                        language=arguments.get("language"), path_prefix=arguments.get("path_prefix"),
+                        limit=limit, before=effective_before, after=effective_after, exclude=exclusion,
+                    ))
+                return finish_excluded(add_literal_hint(data, pattern, regex, invert_match), exclusion), False
             except InvalidPattern as e:
                 return str(e), True
         if semantic:
             query_embedding = embed_text(pattern)
-            matches = search_artifacts_semantic(
+            matches = semantic_matches(
                 conn,
                 query_embedding,
+                exclusion,
+                limit,
                 language=arguments.get("language"),
                 path_prefix=arguments.get("path_prefix"),
                 status=status,
-                limit=limit,
             )
             if not matches and not any_artifact_has_embedding(conn):
                 return (
@@ -870,22 +958,25 @@ def _tool_search(db_path: Path, arguments: dict[str, Any]) -> tuple[Any, bool]:
                     "file_path": m.artifact.file_path,
                     "status": m.artifact.status,
                     "signature": m.artifact.signature,
+                    "start_line": m.artifact.start_line,
+                    "end_line": m.artifact.end_line,
                     "score": m.score,
                     "possibly_stale": m.artifact.file_path in stale_paths,
                 }
                 for m in matches
             ]
         else:
-            matches = search_artifacts(
+            matches, kept_total = function_matches(
                 conn,
                 pattern,
+                exclusion,
+                limit,
                 ignore_case=ignore_case,
                 regex=regex,
                 invert_match=invert_match,
                 language=arguments.get("language"),
                 path_prefix=arguments.get("path_prefix"),
                 status=status,
-                limit=limit,
             )
             scope = search_scope(conn, arguments.get("language"), arguments.get("path_prefix"))
             stale_paths = stale_paths_checked(conn, [a.file_path for a in matches])
@@ -899,6 +990,8 @@ def _tool_search(db_path: Path, arguments: dict[str, Any]) -> tuple[Any, bool]:
                     "file_path": a.file_path,
                     "status": a.status,
                     "signature": a.signature,
+                    "start_line": a.start_line,
+                    "end_line": a.end_line,
                     "possibly_stale": a.file_path in stale_paths,
                     **({"partial": True} if a.function_id in partial_ids else {}),
                     **({"matched_in": "qualified_name"} if not invert_match and matched_only_by_qualified_name(a, pattern, ignore_case, regex) else {}),
@@ -906,12 +999,13 @@ def _tool_search(db_path: Path, arguments: dict[str, Any]) -> tuple[Any, bool]:
                 for a in matches
             ]
             functions_shown = len(results)
-            total_functions = functions_shown
-            if functions_shown >= limit:  # there may be more than were asked for: count them, so a cut-off is never silent
+            total_functions = functions_shown if kept_total is None else kept_total
+            if kept_total is None and functions_shown >= limit:  # there may be more than were asked for: count them, so a cut-off is never silent
                 total_functions = count_search_artifacts(
                     conn, pattern, ignore_case=ignore_case, regex=regex, invert_match=invert_match,
                     language=arguments.get("language"), path_prefix=arguments.get("path_prefix"), status=status,
                 )
+            source_note = add_source(conn, results, with_source, db_path.parent.parent) if with_source else None  # the first N function rows
             if with_documents:
                 results += docs_core.section_matches(conn, pattern, limit, status, arguments.get("path_prefix"))
             not_indexed = [] if invert_match else skipped_matching_pattern(conn, pattern, regex=regex, ignore_case=ignore_case)
@@ -920,6 +1014,8 @@ def _tool_search(db_path: Path, arguments: dict[str, Any]) -> tuple[Any, bool]:
         conn.close()
 
     data = {"pattern": pattern, "semantic": semantic, **scope, "total_matches": len(results), "matches": results}
+    if not semantic and source_note:
+        data["note"] = source_note
     if "changed_since_scan" in changed:
         data.update(changed)
     if semantic:
@@ -931,7 +1027,8 @@ def _tool_search(db_path: Path, arguments: dict[str, Any]) -> tuple[Any, bool]:
             sentence = f"Showing {functions_shown} of {total_functions} matching functions, best match first; raise limit to see more."
             data["note"] = f"{data['note']} {sentence}" if data.get("note") else sentence
         add_not_indexed(None, data, not_indexed)  # functions the pattern names that a parse error kept out of the index
-    return data, False
+        data = add_literal_hint(data, pattern, regex, invert_match)  # a literal that finds nothing, for a pattern that looks like a regex
+    return finish_excluded(data, exclusion), False
 
 
 def _resolve_id(conn: Any, function_id: str) -> tuple[Optional[str], Optional[str]]:
@@ -978,8 +1075,9 @@ def _tool_refs_get(db_path: Path, arguments: dict[str, Any]) -> tuple[Any, bool]
     except (duckdb.Error, WorkerIPCError) as e:
         return _db_unavailable_message(e), True
     try:
-        return get_refs(conn, symbol, kind=arguments.get("kind"), context=int(arguments.get("context", 0)), limit=int(arguments.get("limit", 50)),
-                        unresolved=arguments.get("unresolved", "files"), root=db_path.parent.parent), False
+        exclusion = _exclusion(conn, arguments)
+        return finish_excluded(get_refs(conn, symbol, kind=arguments.get("kind"), context=int(arguments.get("context", 0)), limit=int(arguments.get("limit", 50)),
+                        unresolved=arguments.get("unresolved", "files"), root=db_path.parent.parent, path_prefix=arguments.get("path_prefix"), exclude=exclusion), exclusion), False
     except ValueError as e:
         return str(e), True
     finally:
@@ -996,6 +1094,9 @@ def _tool_deps_get(db_path: Path, arguments: dict[str, Any]) -> tuple[Any, bool]
         return f"Invalid direction: {direction!r}. Must be one of {_VALID_DIRECTIONS}.", True
 
     depth = max(1, min(5, int(arguments.get("depth", 1))))
+    context = arguments.get("context", 0)
+    if isinstance(context, bool) or not isinstance(context, int) or context < 0:
+        return "context is a whole number of lines, 0 or more", True
 
     try:
         conn = _connect_readonly(db_path)
@@ -1024,7 +1125,7 @@ def _tool_deps_get(db_path: Path, arguments: dict[str, Any]) -> tuple[Any, bool]
                 message += f" Did you mean one of: {', '.join(similar)}?"
             return message, True
 
-        callees, callers = get_dependency_info(conn, function_id, depth)
+        callees, callers = get_dependency_info(conn, function_id, depth, root=db_path.parent.parent, context=context)
         if direction == "callees":
             callers = []
         elif direction == "callers":
@@ -1035,6 +1136,8 @@ def _tool_deps_get(db_path: Path, arguments: dict[str, Any]) -> tuple[Any, bool]
             "function_id": function_id,
             "function_name": artifact.function_name,
             "file_path": artifact.file_path,
+            "start_line": artifact.start_line,
+            "end_line": artifact.end_line,
             "status": artifact.status,
             "possibly_stale": artifact.file_path in stale_paths_checked(conn, [artifact.file_path]),
             "depth": depth,
@@ -1052,7 +1155,7 @@ def _tool_deps_get(db_path: Path, arguments: dict[str, Any]) -> tuple[Any, bool]
     finally:
         conn.close()
 
-    return result, False
+    return _filtered(db_path, result, arguments), False
 
 
 def _tool_unused(db_path: Path, arguments: dict[str, Any]) -> tuple[Any, bool]:
@@ -1065,8 +1168,8 @@ def _tool_unused(db_path: Path, arguments: dict[str, Any]) -> tuple[Any, bool]:
         return _db_unavailable_message(e), True
 
     try:
-        results = list_unused_artifacts(conn, path_prefix=path_prefix, limit=limit)
-        total_count = count_unused_artifacts(conn, path_prefix=path_prefix)
+        exclusion = _exclusion(conn, arguments)
+        results, total_count = unused_candidates(conn, path_prefix, exclusion, limit)
         stale_paths = stale_paths_checked(conn, [a.file_path for a in results])
         only_test_called = only_test_caller_function_ids(conn, [a.function_id for a in results])
     finally:
@@ -1090,7 +1193,7 @@ def _tool_unused(db_path: Path, arguments: dict[str, Any]) -> tuple[Any, bool]:
             for a in results
         ],
     }
-    return result, False
+    return finish_excluded(result, exclusion), False
 
 
 def _tool_status(db_path: Path, arguments: dict[str, Any]) -> tuple[Any, bool]:
@@ -1148,6 +1251,11 @@ def _tool_status(db_path: Path, arguments: dict[str, Any]) -> tuple[Any, bool]:
             result["database"] = storage
     finally:
         conn.close()
+
+    from drspec.core.settings import problems_of
+
+    if problems_of(db_path):  # a broken line of _drspec/config.toml, named: the only thing the settings file adds to the status
+        result["settings_problems"] = problems_of(db_path)
 
     return result, False
 
@@ -1268,7 +1376,80 @@ def _tool_contract_list(db_path: Path, arguments: dict[str, Any]) -> tuple[Any, 
     return result, False
 
 
+def _source_ids(arguments: dict[str, Any]) -> tuple[list, Optional[str]]:
+    """The function IDs of a `source_get` call: `function_ids` (a list, at most `source_view.MAX_IDS`) or the one `function_id`."""
+    many = arguments.get("function_ids")
+    if many is not None:
+        if not isinstance(many, list) or not many or not all(isinstance(item, str) and item for item in many):
+            return [], "function_ids is a list of function IDs (at least one)"
+        if len(many) > source_view.MAX_IDS:
+            return [], f"at most {source_view.MAX_IDS} function IDs per call (got {len(many)})"
+        return list(many), None
+    single = arguments.get("function_id")
+    if not single:
+        return [], "Missing required argument: function_id (or function_ids)"
+    return [single], None
+
+
 def _tool_source_get(db_path: Path, arguments: dict[str, Any]) -> tuple[Any, bool]:
+    """`source_get`: the part asked for (`lines`, `around`, `max_lines`, `signature_only`), several ids, or the compact form
+    (`core/source_view.py`). Asked for nothing of the kind, a body longer than `source_view.DEFAULT_MAX_LINES` is capped to its head and
+    tail; `full: true` gives its head up to `FULL_MAX_LINES` lines; `around` without `max_lines` is cut at `AROUND_MAX_LINES`. A body
+    within its cap, and the JSON form, is the whole text as it always was."""
+    ids, failure = _source_ids(arguments)
+    if failure:
+        return failure, True
+    try:
+        window = source_view.parse_lines(arguments["lines"]) if arguments.get("lines") is not None else None
+    except source_view.ViewError as error:
+        return str(error), True
+    max_lines = arguments.get("max_lines")
+    if max_lines is not None and (isinstance(max_lines, bool) or not isinstance(max_lines, int) or max_lines < 1):
+        return "max_lines is a whole number of lines, at least 1", True
+    signature_only = bool(arguments.get("signature_only"))
+    around = None
+    if arguments.get("around") is not None:  # `around` with `context` (5 lines each side) and `regex`
+        context = arguments.get("context", 5)
+        if isinstance(context, bool) or not isinstance(context, int) or context < 0:
+            return "context is a whole number of lines, 0 or more", True
+        around = (str(arguments["around"]), bool(arguments.get("regex")), context)
+    shaped = window is not None or max_lines is not None or signature_only or around is not None
+    if arguments.get("full") and shaped:
+        return "full is the whole body: it does not go with lines, around, max_lines or signature_only", True
+    fmt = arguments.get("format")
+    # The caps (MCP only: the JSON keeps the whole body, and an explicit `lines` range is never capped): `default` (a body past
+    # DEFAULT_MAX_LINES: its head and tail), `full` (`full: true`: the head, FULL_MAX_LINES lines), `around` (windows with no max_lines:
+    # AROUND_MAX_LINES lines in all). `max_lines`, when the caller asks for one, is obeyed as given.
+    cap = None
+    if fmt != "json":
+        if not shaped:
+            cap = "full" if arguments.get("full") else "default"
+        elif around is not None and max_lines is None:
+            cap = "around"
+    if cap is not None:
+        max_lines = source_view.CAP_LINES[cap]
+    if len(ids) == 1 and not shaped and fmt != "compact":
+        whole_args = {**arguments, "function_id": ids[0]}
+        if cap is None:
+            return _tool_source_whole(db_path, whole_args)
+        result, failed = _tool_source_whole(db_path, whole_args)
+        if failed or not isinstance(result, dict) or source_view.body_count(result) <= max_lines:
+            return result, failed
+        return source_view.Answer(entries=[result], max_lines=max_lines, cap=cap), False
+    try:
+        conn = _connect_readonly(db_path)
+    except (duckdb.Error, WorkerIPCError) as e:
+        return _db_unavailable_message(e), True
+    try:
+        answer = source_view.lookup(conn, ids, window, max_lines, signature_only, around, cap=cap)
+    finally:
+        conn.close()
+    if not answer.many and answer.failed:
+        return answer.failed[0]["error"], True
+    return answer, False
+
+
+def _tool_source_whole(db_path: Path, arguments: dict[str, Any]) -> tuple[Any, bool]:
     function_id = arguments.get("function_id")
     if not function_id:
         return "Missing required argument: function_id", True
@@ -1562,7 +1743,7 @@ def _tool_init(db_path: Path, arguments: dict[str, Any]) -> tuple[Any, bool]:
             conn.close()
 
         copied_templates = copy_agent_templates(get_templates_path(), agents_folder)
-        gitignore_updated = update_gitignore(project_root)
+        gitignore_updated, gitignore_text = apply_gitignore(project_root, skip=bool(arguments.get("no_gitignore", False)))
     except Exception as e:
         return f"Initialization failed: {e}", True
 
@@ -1573,6 +1754,7 @@ def _tool_init(db_path: Path, arguments: dict[str, Any]) -> tuple[Any, bool]:
         "agents_folder": str(agents_folder),
         "templates_copied": copied_templates,
         "gitignore_updated": gitignore_updated,
+        "gitignore": gitignore_text,
         "confidence_threshold": confidence_threshold,
         "already_initialized": False,
     }, target_db_path, arguments)
@@ -1602,7 +1784,7 @@ def _tool_deps_plot(db_path: Path, arguments: dict[str, Any]) -> tuple[Any, bool
     try:
         artifact = get_artifact(conn, function_id)
         if artifact is None:
-            similar = _contract_similar_functions(conn, function_id)
+            similar = find_similar_functions(conn, function_id)  # (deps plot: any function; `contract get` is the one that needs a contract)
             message = f"Function not found: {function_id}."
             if similar:
                 message += f" Did you mean one of: {', '.join(similar)}?"
@@ -1893,42 +2075,36 @@ def _tool_worker_stop(db_path: Path, arguments: dict[str, Any]) -> tuple[Any, bo
 
 
 def _tool_config_get(db_path: Path, arguments: dict[str, Any]) -> tuple[Any, bool]:
+    """The settings file of the project (`_drspec/config.toml`), read on each call: a value and where it comes from (default, file, environment)."""
     key = arguments.get("key")
+    if key is None:
+        return {"settings": list_settings(db_path), "problems": problems_of(db_path)}, False
     try:
-        conn = get_worker_connection(db_path)
-    except (duckdb.Error, WorkerIPCError) as e:
-        return _db_unavailable_message(e), True
-    try:
-        if key is None:
-            return {"settings": list_settings(conn)}, False
-        try:
-            value = get_setting(conn, key)
-        except SettingError as e:
-            return str(e), True
-        return setting_record(key, value), False
-    finally:
-        conn.close()
+        value, source = value_of(key, db_path)
+    except SettingError as e:
+        return str(e), True
+    return setting_record(key, value, source), False
 
 
 def _tool_config_set(db_path: Path, arguments: dict[str, Any]) -> tuple[Any, bool]:
+    """Write (or reset) one setting in the project's settings file; a value that does not fit leaves the file as it is."""
     key = arguments.get("key")
     if not key:
         return "Missing required argument: key", True
     reset = bool(arguments.get("reset", False))
     if not reset and "value" not in arguments:
         return "Missing required argument: value (or pass reset=true)", True
+    if not Path(db_path).parent.exists():
+        return "DrSpec not initialized. Run 'drspec init' first.", True
     try:
-        conn = get_worker_connection(db_path)
-    except (duckdb.Error, WorkerIPCError) as e:
-        return _db_unavailable_message(e), True
-    try:
-        try:
-            value = reset_setting(conn, key) if reset else set_setting(conn, key, arguments["value"])
-        except SettingError as e:
-            return str(e), True
-        return setting_record(key, value), False
-    finally:
-        conn.close()
+        if reset:
+            reset_setting(db_path, key)
+        else:
+            set_setting(db_path, key, arguments["value"])
+        value, source = value_of(key, db_path)
+    except SettingError as e:
+        return str(e), True
+    return setting_record(key, value, source), False
 
 
 def _tool_worker_status(db_path: Path, arguments: dict[str, Any]) -> tuple[Any, bool]:
@@ -2050,29 +2226,159 @@ def _tool_call_result(text: str, is_error: bool, notice: Optional[str] = None) -
     return {"content": content, "isError": is_error}
 
 
+#: The format of a result when the call does not ask for one: compact, the shorter form (the tools return text when that is shorter).
+DEFAULT_FORMAT = "compact"
+
+
+def _requested_format(arguments: dict[str, Any]) -> str:
+    """The format a call asks for. Omitted: compact, except that `details` (status) and `verbose` (scan) keep the whole text they
+    have always given, which is the text form."""
+    if arguments.get("format"):
+        return arguments["format"]
+    return "text" if arguments.get("details") or arguments.get("verbose") else DEFAULT_FORMAT
+
+
 def _format_of(tool_name: str, fmt: Optional[str]) -> Optional[str]:
     """The format a tool's result is rendered in: what was asked, except that the text of `source_get` is code an assistant may copy
     into an edit, so it is never compacted."""
     return None if fmt == "compact" and tool_name == "source_get" else fmt
 
 
-def _render_tool_result(payload: Any, fmt: Optional[str]) -> str:
+def tool_names() -> frozenset:
+    """The names of the MCP tools: the CLI prints a command's result with the MCP rule when its command path names one of them."""
+    return frozenset(tool["name"] for tool in _TOOLS)
+
+
+def _without_first_hop_via(value: Any) -> Any:
+    """The payload with `via` empty on the depth-1 entries: the first hop's via is the target, so it is not written (an empty `via` is its
+    default, and compact writes nothing for a default, so the record keeps the table's fields and no `!via` mark is needed)."""
+    if isinstance(value, dict):
+        out = {key: _without_first_hop_via(item) for key, item in value.items()}
+        if out.get("depth") == 1 and "via" in out:
+            out["via"] = ""
+        return out
+    if isinstance(value, list):
+        return [_without_first_hop_via(item) for item in value]
+    return value
+
+
+class _IndexNoteShown:
+    """The index-incomplete note of `source_get` in the text, for this MCP server process: printed on the first answer, and again only
+    when the pending count differs from the last one printed (the JSON keeps `index` and `note` on every answer)."""
+
+    def __init__(self) -> None:
+        self.pending: Optional[int] = None
+
+    def text_record(self, record: dict) -> dict:
+        index = record.get("index")
+        if not index:
+            self.pending = None
+            return record
+        if self.pending == index.get("pending"):
+            return {key: value for key, value in record.items() if key not in ("index", "note")}
+        self.pending = index.get("pending")
+        return record
+
+
+_source_index_note = _IndexNoteShown()
+
+
+class _CallersNoteShown:
+    """The partly-parsed caveat of a `deps get` for callers, in the text, for this MCP server process: printed on the first answer, and
+    again only when the count of partly parsed files changes (the JSON keeps `callers_note` and `partially_parsed_files` on every answer).
+    A callers answer without the caveat (no file is partly parsed) starts the count over."""
+
+    def __init__(self) -> None:
+        self.count: Optional[int] = None
+
+    def text_payload(self, payload: dict) -> dict:
+        if "direction" not in payload or payload["direction"] == "callees":
+            return payload  # not a callers answer: no caveat, and nothing to remember
+        if "callers_note" not in payload:
+            self.count = None
+            return payload
+        count = payload["partially_parsed_files"]
+        if count == self.count:
+            return {key: value for key, value in payload.items() if key not in ("callers_note", "partially_parsed_files")}
+        self.count = count
+        return payload
+
+
+_callers_note_shown = _CallersNoteShown()
+
+
+def _source_text_record(payload: dict) -> dict:
+    """The text of one function's record: the lean view (`source_view.lean_record`) and the index note as `_IndexNoteShown` decides."""
+    return source_view.lean_record(_source_index_note.text_record(payload))
+
+
+#: The top-level fields a tool's compact answer leaves out, because the caller has them: the arguments it echoes (`None`: whatever its
+#: value) and a default (`kind: any`). JSON keeps every key.
+_COMPACT_ECHOES: dict[str, dict[str, Any]] = {
+    "deps_get": {"depth": None, "direction": None},
+    "unused": {"limit": None, "path_filter": None},
+    "refs_get": {"kind": "any"},
+}
+_UNRESOLVED_REPEATS = ("name", "message")  # of an unresolved block: its counts (`call_sites`, `functions`) and its sites say the same
+
+
+def _without_echoes(payload: Any, tool_name: Optional[str]) -> Any:
+    """The top-level payload without the fields of `_COMPACT_ECHOES` for its tool (the echoes of the caller's own arguments are the answer's
+    top level only: a caller record's `depth` is its own), with the unresolved blocks' repeats left out (`_without_repeats`)."""
+    if not isinstance(payload, dict):
+        return payload
+    echoes = _COMPACT_ECHOES.get(tool_name or "", {})
+    return {
+        key: _without_repeats(value)
+        for key, value in payload.items()
+        if not (key in echoes and (echoes[key] is None or value == echoes[key]))
+    }
+
+
+def _without_repeats(value: Any) -> Any:
+    """The value with `name` and `message` left out of each unresolved block (a dict with `call_sites`, `functions` and `sites`): the counts
+    and the sites say the same. Anything else is as it is, at any depth."""
+    if isinstance(value, list):
+        return [_without_repeats(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    unresolved = {"call_sites", "functions", "sites"} <= set(value)
+    return {key: _without_repeats(item) for key, item in value.items() if not (unresolved and key in _UNRESOLVED_REPEATS)}
+
+
+def _render_tool_result(payload: Any, fmt: Optional[str], tool_name: Optional[str] = None) -> str:
     """Turn a `_tool_*` handler's bare-dict payload into response text,
     centrally, instead of inside each of the 24 handlers.
 
-    `format: "json"` keeps the old always-JSON behavior; anything else
-    (including omitted) renders the same plain text the CLI prints, via
+    `format: "json"` keeps the old always-JSON behavior; `"compact"` is the
+    shorter form; anything else (None included: the caller applies the
+    default, see `_format_of`) renders the same plain text the CLI prints, via
     `cli/output.py`'s renderer — wrapped in `success_response` first
     since that renderer expects `{"success", "data", "error"}`, not a
     bare dict.
     """
     if fmt == "json":
         return json.dumps(payload)
+    if isinstance(payload, dict) and "body" in payload and "function_id" in payload:  # one function's record: the lean text
+        payload = _source_text_record(payload)
+    if isinstance(payload, dict):
+        payload = _callers_note_shown.text_payload(payload)  # the callers caveat: printed on the first answer and when the count changes
     text = render_text(success_response(payload))
     if fmt == "compact":
-        compact = compact_format.encode(payload)
+        compact = compact_format.encode(_without_first_hop_via(text_view(_without_echoes(payload, tool_name), compact=True)))
         return compact if len(compact) <= len(text) else text  # (a very small result is shorter as text: the marker and the quoting cost more)
     return text
+
+
+def _render_source(answer: source_view.Answer, form: str) -> str:
+    """The text of a `source_get` answer for a part of a function or several: `json` (the JSON document), `compact` or `text`."""
+    if form == "json":
+        return json.dumps(answer.payload())
+    if form == "compact":  # the shorter of the two, as the other tools' compact form is: the whole text of one function is today's text
+        compact = answer.compact()
+        text = _render_tool_result(answer.entries[0], None) if answer.is_whole() else answer.text()
+        return compact if len(compact) <= len(text) else text
+    return answer.text()
 
 
 def _trace_tool_call(tool_name: str, arguments: dict[str, Any], text: str, is_error: bool, started: float) -> None:
@@ -2126,7 +2432,7 @@ def handle_message(message: dict[str, Any], db_path: Path) -> Optional[dict[str,
                 "protocolVersion": client_protocol_version,
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": SERVER_NAME, "version": __version__},
-                "instructions": contract_guidance.mcp_instructions(),
+                "instructions": _instructions if _instructions is not None else contract_guidance.mcp_instructions(),
             },
         )
 
@@ -2161,12 +2467,14 @@ def handle_message(message: dict[str, Any], db_path: Path) -> Optional[dict[str,
             from drspec.core.status_text import short_text  # the default status text: the counts, one line per block
 
             text = short_text(payload)
+        elif isinstance(payload, source_view.Answer):  # `source_get` for a part of a function, or several: compact by default
+            text = _render_source(payload, arguments.get("format") or "compact")
         elif tool_name == "scan" and arguments.get("format") != "json" and not arguments.get("verbose"):
             from drspec.core.scan_text import short_text  # the default scan text: a line for the result, one for each thing that needs attention
 
             text = short_text(payload)
         else:
-            text = _render_tool_result(payload, _format_of(tool_name, arguments.get("format")))
+            text = _render_tool_result(payload, _format_of(tool_name, _requested_format(arguments)), tool_name)
         notice = None
         if arguments.get("format") == "json":
             notice = _take_upgrade_notice()  # a JSON result stays a JSON document; the notice is a second content block
@@ -2181,6 +2489,10 @@ def handle_message(message: dict[str, Any], db_path: Path) -> Optional[dict[str,
     return _error(request_id, -32601, f"Method not found: {method}")
 
 
+#: The instructions sent with `initialize`: set by `run` from `contracts.guidance` when the server starts (None: the default text).
+_instructions: Optional[str] = None
+
+
 def run(db_path: Path, in_stream: TextIO = sys.stdin, out_stream: TextIO = sys.stdout) -> None:
     """Blocking stdio loop: one newline-delimited JSON-RPC message per
     line in, one response per line out. Exits on EOF (stdin closed) —
@@ -2189,7 +2501,11 @@ def run(db_path: Path, in_stream: TextIO = sys.stdin, out_stream: TextIO = sys.s
     """
     tracing.set_proc("mcp")
     tracing.bind(db_path)
-    global _started_build
+    global _started_build, _instructions
+    from drspec.core import contract_guidance
+    from drspec.core.settings import get_setting
+
+    _instructions = contract_guidance.mcp_instructions(get_setting(db_path, "contracts.guidance"))  # read once, when the server starts
     from drspec.core.build_id import build_id
 
     _started_build = build_id()  # the code this server runs, so a later reinstall can be told from it

@@ -321,3 +321,78 @@ class TestLongLines:
         (tmp_path / "min.js").write_text("var x=" + "0," * 150000 + "needle;\n")
 
         assert len(json.dumps(live_search(conn, "needle", root=tmp_path))) < 2000
+
+
+class TestYamlConfigFiles:
+    """The yaml config files drspec reads (a `config_files` row that was not skipped) are searched live like the other files: their hits
+    have no function and say `yaml`. Nothing else is added to what is searched."""
+
+    @staticmethod
+    def _config(conn, path, skipped=None):
+        conn.execute("INSERT INTO config_files (file_path, keys, problem, skipped) VALUES (?, 1, NULL, ?)", [path, skipped])
+
+    @staticmethod
+    def _write(tmp_path, name, text):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(text)
+
+    REPRO_YAML = "engine:\n  limits:\n    max_load: 7\nhigh/engine:\n  speed: 9\n"
+
+    def test_a_yaml_hit_has_no_function_and_says_yaml(self, conn, tmp_path):
+        self._write(tmp_path, "config/app.yaml", self.REPRO_YAML)
+        self._config(conn, "config/app.yaml")
+        data = live_search(conn, "max_load", root=tmp_path)
+        assert data["hits"] == [{"file_path": "config/app.yaml", "line": 3, "text": "    max_load: 7", "function_id": None, "kind": "yaml"}]
+
+    def test_a_key_that_is_only_a_yaml_block_is_found_on_its_line(self, conn, tmp_path):
+        self._write(tmp_path, "config/app.yaml", self.REPRO_YAML)
+        self._config(conn, "config/app.yaml")
+        assert [hit["line"] for hit in live_search(conn, "high/engine", root=tmp_path)["hits"]] == [4]
+
+    def test_a_code_hit_keeps_its_keys_and_gets_no_kind(self, conn, tmp_path):
+        self._write(tmp_path, "src/engine.py", "def load():\n    return max_load\n")
+        _add(conn, "src/engine.py", "load", 1, 2)
+        hits = live_search(conn, "max_load", root=tmp_path)["hits"]
+        assert hits == [{"file_path": "src/engine.py", "line": 2, "text": "    return max_load", "function_id": "src/engine.py::load"}]
+
+    def test_a_yaml_file_that_was_not_read_or_was_skipped_is_not_searched(self, conn, tmp_path):
+        self._write(tmp_path, "config/never.yaml", "max_load: 1\n")  # on disk, never read by a scan
+        self._write(tmp_path, "config/big.yaml", "max_load: 2\n")
+        self._config(conn, "config/big.yaml", skipped="over the size limit")
+        assert live_search(conn, "max_load", root=tmp_path)["hits"] == []
+
+    def test_language_yaml_selects_them_and_another_language_leaves_them_out(self, conn, tmp_path):
+        self._write(tmp_path, "config/app.yaml", self.REPRO_YAML)
+        self._config(conn, "config/app.yaml")
+        self._write(tmp_path, "src/engine.py", "max_load = 1\n")
+        _add(conn, "src/engine.py", "load", 1, 1)
+        only_yaml = live_search(conn, "max_load", root=tmp_path, language="yaml")["hits"]
+        assert [hit["file_path"] for hit in only_yaml] == ["config/app.yaml"]
+        no_yaml = live_search(conn, "max_load", root=tmp_path, language="python")["hits"]
+        assert [hit["file_path"] for hit in no_yaml] == ["src/engine.py"]
+
+    def test_the_path_prefix_applies_to_them(self, conn, tmp_path):
+        self._write(tmp_path, "config/app.yaml", self.REPRO_YAML)
+        self._config(conn, "config/app.yaml")
+        self._write(tmp_path, "other/app.yaml", "max_load: 3\n")
+        self._config(conn, "other/app.yaml")
+        assert [hit["file_path"] for hit in live_search(conn, "max_load", root=tmp_path, path_prefix="config/")["hits"]] == ["config/app.yaml"]
+
+    def test_the_limit_counts_a_yaml_hit_like_any_other(self, conn, tmp_path):
+        self._write(tmp_path, "config/app.yaml", "max_load: 1\nmax_load: 2\n")
+        self._config(conn, "config/app.yaml")
+        data = live_search(conn, "max_load", root=tmp_path, limit=1)
+        assert data["total_hits"] == 1 and data["truncated"] is True and len(data["hits"]) == 1
+
+    def test_an_edit_since_the_scan_is_searched_as_it_is_now(self, conn, tmp_path):
+        self._write(tmp_path, "config/app.yaml", self.REPRO_YAML)
+        self._config(conn, "config/app.yaml")
+        self._write(tmp_path, "config/app.yaml", "engine:\n  max_load: 9\n")  # edited after the scan: the new line is found
+        assert [hit["text"] for hit in live_search(conn, "max_load", root=tmp_path)["hits"]] == ["  max_load: 9"]
+
+    def test_a_yaml_file_deleted_since_the_scan_is_not_searched_and_is_no_error(self, conn, tmp_path):
+        self._write(tmp_path, "config/app.yaml", self.REPRO_YAML)
+        self._config(conn, "config/app.yaml")
+        (tmp_path / "config" / "app.yaml").unlink()
+        data = live_search(conn, "max_load", root=tmp_path)
+        assert data["hits"] == [] and "unreadable_files" not in data

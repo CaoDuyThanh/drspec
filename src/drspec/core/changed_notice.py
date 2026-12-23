@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Tuple
 
+from drspec.core.settings import read_all_settings
 from drspec.db.queries import list_scanned_files, list_staleness_queue
 
 #: Folders looked into for new files, and names listed in the line, at most.
@@ -76,13 +77,15 @@ def changed_since_scan(
             edited.append(path)
     added: List[str] = []
     if look_for_new:
-        added = [path for path in _new_beside(root, before, [p for p in paths if p in before.snapshots]) if path not in before.queued]
+        known = [p for p in paths if p in before.snapshots]
+        added = [path for path in _new_beside(root, before, known, read_all_settings(conn)) if path not in before.queued]
     return {"edited": sorted(edited), "deleted": sorted(deleted), "added": added, "being_read": sorted(being_read)}
 
 
-def _new_beside(root: Path, before: Before, known: List[str]) -> List[str]:
+def _new_beside(root: Path, before: Before, known: List[str], settings: Optional[Dict[str, Any]] = None) -> List[str]:
     """The files in the folders of `known` that drspec reads and has no snapshot of: a folder listed, nothing opened. A name that could
-    be a file of the project is then checked against the project's own rules (`.gitignore`, `scan.ignore`, generated folders)."""
+    be a file of the project is then checked against the project's own rules (`.gitignore`, `scan.ignore`, `scan.include`, generated
+    folders), with the settings the scan uses."""
     from drspec.core.scanner import Scanner
 
     scanner = Scanner()
@@ -100,7 +103,7 @@ def _new_beside(root: Path, before: Before, known: List[str]) -> List[str]:
         return []
     from drspec.core.project_files import list_project_files
 
-    return list_project_files(root, scanner, (), None, count_ignored=False, only=unknown).files
+    return list_project_files(root, scanner, (), settings, count_ignored=False, only=unknown).files
 
 
 def _listed(names: List[str]) -> str:

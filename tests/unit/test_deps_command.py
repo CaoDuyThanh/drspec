@@ -132,12 +132,16 @@ class TestGetDependencyInfo:
             "function_id": "process.py::process",
             "function_name": "process",
             "file_path": "process.py",
+            "start_line": 1,  # (the function's span, as `search` and `refs get` rows carry it)
+            "end_line": 5,
             "depth": 1,
             "relation": "calls",
             "confidence": None,
             "has_contract": True,
             "status": "PENDING",
             "possibly_stale": False,
+            "via": "main",  # (the function of the walk it is reached through: the target's caller)
+            "leaf": False,
         }
 
     def test_empty_when_no_dependencies(self, db_conn):
@@ -218,8 +222,10 @@ class TestDepsResponseFormat:
         callees, callers = get_dependency_info(sample_dependency_graph, "process.py::process", depth=1)
 
         assert len(callees) == 2 and len(callers) == 1
-        for entry in callees + callers:
-            assert set(entry) == ENTRY_FIELDS
+        for entry in callees:
+            assert set(entry) == ENTRY_FIELDS | {"via", "leaf", "start_line", "end_line"}  # `via`, the chain's end and the span are added (additive)
+        for entry in callers:
+            assert set(entry) == ENTRY_FIELDS | {"via", "top", "start_line", "end_line"}
 
 
 # =============================================================================

@@ -509,7 +509,9 @@ class TestContractTools:
         assert list_data["total"] == 1
         assert list_data["contracts"][0]["function_id"] == fid("src/app.py", "main")
 
-    def test_get_missing_contract_suggests_similar(self, db_path):
+    def test_get_missing_contract_suggests_similar(self, db_path, conn):
+        # `contract_get` suggests only functions that have a contract, so `main` (the similar one) gets one
+        insert_contract(conn, fid("src/app.py", "main"), '{"function_signature": "def main():", "intent_summary": "runs", "invariants": []}', 0.8)
         result = _call(db_path, "contract_get", {"function_id": fid("src/app.py", "mian")})
         assert result["isError"] is True
         assert "main" in result["content"][0]["text"]
@@ -1051,28 +1053,28 @@ class TestWorkerStopTool:
         assert "Could not stop worker" in result["content"][0]["text"]
 
 
-class TestConfigTools:
-    def test_get_lists_everything_or_one_key(self, db_path):
-        everything, is_error = _call_text(db_path, "config_get", {})
-        one, _ = _call_text(db_path, "config_get", {"key": "worker.rescan_budget"})
+class TestConfigTools:  # (a set needs the project folder: `placed_db`)
+    def test_get_lists_everything_or_one_key(self, placed_db):
+        everything, is_error = _call_text(placed_db, "config_get", {})
+        one, _ = _call_text(placed_db, "config_get", {"key": "worker.rescan_budget"})
 
         assert is_error is False
         assert "worker.poll_interval" in {s["key"] for s in everything["settings"]}
         assert (one["value"], one["is_default"]) == (200, True)
 
-    def test_set_then_reset(self, db_path):
-        changed, is_error = _call_text(db_path, "config_set", {"key": "worker.rescan_budget", "value": 25})
+    def test_set_then_reset(self, placed_db):
+        changed, is_error = _call_text(placed_db, "config_set", {"key": "worker.rescan_budget", "value": 25})
         assert is_error is False and changed["value"] == 25
-        assert _call_text(db_path, "config_get", {"key": "worker.rescan_budget"})[0]["value"] == 25
+        assert _call_text(placed_db, "config_get", {"key": "worker.rescan_budget"})[0]["value"] == 25
 
-        restored, _ = _call_text(db_path, "config_set", {"key": "worker.rescan_budget", "reset": True})
+        restored, _ = _call_text(placed_db, "config_set", {"key": "worker.rescan_budget", "reset": True})
         assert (restored["value"], restored["is_default"]) == (200, True)
 
-    def test_a_boolean_can_be_set_as_a_json_boolean(self, db_path):
-        data, is_error = _call_text(db_path, "config_set", {"key": "embedding.enabled", "value": False})
+    def test_a_boolean_can_be_set_as_a_json_boolean(self, placed_db):
+        data, is_error = _call_text(placed_db, "config_set", {"key": "embedding.enabled", "value": False})
         assert is_error is False and data["value"] is False
 
-    def test_errors_are_tool_errors(self, db_path):
+    def test_errors_are_tool_errors(self, placed_db):
         for arguments in (
             {"key": "nope", "value": 1},
             {"key": "worker.poll_interval", "value": 0},
@@ -1149,14 +1151,14 @@ class TestRunStdioFraming:
         assert len(lines) == 1
 
 
-class TestDefaultOutputFormat:
-    """A tool's own default (`format` omitted) is the same
-    Graphify-style labeled plain text `cli/output.py` renders for the
-    equivalent CLI command — not JSON. `format: "json"` is the
-    explicit opt-in that keeps the old always-JSON behavior."""
+class TestTextOutputFormat:
+    """`format: "text"` is the same Graphify-style labeled plain text
+    `cli/output.py` renders for the equivalent CLI command (the compact
+    form is the default now: see `TestCompactIsTheDefault`). `format:
+    "json"` is the explicit opt-in that keeps the old always-JSON behavior."""
 
-    def test_status_default_is_labeled_plain_text_a_flat_record(self, db_path):
-        result = _call(db_path, "status", {})
+    def test_status_text_is_a_flat_record_of_counts(self, db_path):
+        result = _call(db_path, "status", {"format": "text"})
         assert result["isError"] is False
         text = result["content"][0]["text"]
         assert "{" not in text
@@ -1170,8 +1172,8 @@ class TestDefaultOutputFormat:
         data = json.loads(json_result["content"][0]["text"])
         assert data["artifacts"]["total"] == 2
 
-    def test_search_default_renders_matches_as_labeled_records_a_list(self, db_path):
-        result = _call(db_path, "search", {"pattern": "helper"})
+    def test_search_text_renders_matches_as_labeled_records_a_list(self, db_path):
+        result = _call(db_path, "search", {"pattern": "helper", "format": "text"})
         assert result["isError"] is False
         text = result["content"][0]["text"]
         assert "{" not in text
@@ -1184,8 +1186,8 @@ class TestDefaultOutputFormat:
         ids = {m["function_id"] for m in data["matches"]}
         assert ids == {fid("src/app.py", "main"), fid("src/app.py", "helper")}
 
-    def test_deps_get_default_renders_an_edge_shaped_graph_with_arrows(self, db_path):
-        result = _call(db_path, "deps_get", {"function_id": fid("src/app.py", "main"), "direction": "callees"})
+    def test_deps_get_text_renders_an_edge_shaped_graph_with_arrows(self, db_path):
+        result = _call(db_path, "deps_get", {"function_id": fid("src/app.py", "main"), "direction": "callees", "format": "text"})
         assert result["isError"] is False
         text = result["content"][0]["text"]
         assert "{" not in text
@@ -1198,6 +1200,35 @@ class TestDefaultOutputFormat:
         )
         data = json.loads(json_result["content"][0]["text"])
         assert [c["function_id"] for c in data["callees"]] == [fid("src/app.py", "helper")]
+
+class TestCompactIsTheDefault:
+    """A call that does not say `format` gets what `format: "compact"` returns (the shorter of the two forms); `source_get` is the
+    one tool whose text is never compacted; `format: "text"` and `"json"` are unchanged."""
+
+    @pytest.mark.parametrize(
+        "tool, arguments",
+        [
+            ("search", {"pattern": "helper"}),
+            ("refs_get", {"symbol": "Owner::member"}),
+            ("deps_get", {"function_id": fid("src/app.py", "main"), "direction": "callees"}),
+            ("status", {}),
+        ],
+    )
+    def test_omitted_format_returns_what_compact_returns(self, db_path, tool, arguments):
+        default = _call(db_path, tool, arguments)["content"][0]["text"]
+        compact = _call(db_path, tool, {**arguments, "format": "compact"})["content"][0]["text"]
+        assert default == compact
+
+    def test_search_without_format_is_the_compact_form_and_text_is_still_asked_for_by_name(self, db_path):
+        default = _call(db_path, "search", {"pattern": "helper"})["content"][0]["text"]
+        assert default.startswith("~B") or not default.startswith("~")  # compact, or text when that is the shorter one
+        assert _call(db_path, "search", {"pattern": "helper", "format": "text"})["content"][0]["text"].startswith("Pattern: helper")
+
+    def test_source_get_without_format_is_text(self, db_path):
+        default = _call(db_path, "source_get", {"function_id": fid("src/app.py", "helper")})["content"][0]["text"]
+        assert not default.startswith("~B") and not default.startswith("~J")
+        assert default == _call(db_path, "source_get", {"function_id": fid("src/app.py", "helper"), "format": "text"})["content"][0]["text"]
+
 
     def test_error_text_is_a_plain_message_regardless_of_format(self, db_path):
         """Rendering a single error message as labeled text adds
@@ -1235,13 +1266,255 @@ class TestCompactOutputFormat:
         assert "  " + fid("src/app.py", "helper").split("::", 1)[1] in [line.split("\t")[0] for line in lines]
         assert "src/app.py::" not in text
 
-    def test_source_get_is_never_compacted(self, db_path):
+    def test_source_get_of_one_function_is_its_text_unless_compact_is_shorter(self, db_path):
+        """One id with no line option is the whole text (the default); an explicit compact answer is the compact form when it is shorter,
+        and the same text when it is not (the whole body of a small function is shorter as text)."""
         arguments = {"function_id": fid("src/app.py", "main")}
         text = _call(db_path, "source_get", arguments)["content"][0]["text"]
-        assert _call(db_path, "source_get", {**arguments, "format": "compact"})["content"][0]["text"] == text
+        assert not text.startswith("~S")
+        compact = _call(db_path, "source_get", {**arguments, "format": "compact"})["content"][0]["text"]
+        assert compact == text or (compact.startswith("~S") and len(compact) < len(text))
 
     def test_every_tool_offers_the_format(self):
         assert all("compact" in tool["inputSchema"]["properties"]["format"]["enum"] for tool in mcp_server._TOOLS)
 
     def test_an_error_is_the_same_message_in_every_format(self, db_path):
         assert _call(db_path, "search", {"format": "compact"})["content"][0]["text"] == _call(db_path, "search", {})["content"][0]["text"]
+
+
+class TestSourceGetViews:
+    """`source_get` for a part of a function, several ids and the compact form (`core/source_view.py`); one id with no option is the
+    whole text as before. The functions are in the in-memory database of the fixture (no process, no file of data)."""
+
+    BIG_ID = "src/big.py::big#00000002"
+
+    @pytest.fixture
+    def big(self, conn, db_path):
+        from drspec.db import insert_artifact
+
+        body = "\n".join(f"step{index}()" if 0 < index < 19 else ("def big():" if index == 0 else "return 0") for index in range(20))
+        insert_artifact(conn, function_id=self.BIG_ID, file_path="src/big.py", function_name="big", signature="def big():", body=body,
+                        code_hash="h2", language="python", start_line=6, end_line=25)
+        return self.BIG_ID
+
+    def test_several_ids_without_a_format_are_the_shorter_of_compact_and_text(self, db_path):
+        """The compact default: the server returns the compact form when it is shorter, and the text when it is not (T-215)."""
+        arguments = {"function_ids": [fid("src/app.py", "main"), fid("src/app.py", "helper")]}
+        default = _call(db_path, "source_get", arguments)["content"][0]["text"]
+        compact = _call(db_path, "source_get", {**arguments, "format": "compact"})["content"][0]["text"]
+        text = _call(db_path, "source_get", {**arguments, "format": "text"})["content"][0]["text"]
+        assert default == (compact if len(compact) <= len(text) else text)
+
+    def test_an_id_that_fails_is_an_error_record_and_the_others_are_answered(self, db_path):
+        arguments = {"function_ids": [fid("src/app.py", "main"), "src/app.py::nope#00000000"]}
+        result = _call(db_path, "source_get", arguments)
+        assert result["isError"] is False
+        text = result["content"][0]["text"]
+        assert fid("src/app.py", "main") in text and "src/app.py::nope#00000000" in text and "No function exists" in text
+
+
+    def test_a_range_is_numbered_as_in_the_file_and_one_outside_is_an_error_result(self, db_path, big):
+        text = _call(db_path, "source_get", {"function_id": big, "lines": "7-8", "format": "text"})["content"][0]["text"]
+        assert text.splitlines() == [big, "Lines 7-8 of 20 (the function is lines 6-25)", "7  step1()", "8  step2()"]
+        failed = _call(db_path, "source_get", {"function_id": big, "lines": "90-99"})
+        assert failed["isError"] is True and "are outside" in failed["content"][0]["text"]
+
+    def test_max_lines_writes_one_marker_between_the_head_and_the_tail(self, db_path, big):
+        text = _call(db_path, "source_get", {"function_id": big, "max_lines": 6, "format": "text"})["content"][0]["text"]
+        assert "... 14 lines omitted (use --lines to read them) ..." in text.splitlines()
+
+    def test_signature_only_has_no_body_and_json_keeps_the_keys(self, db_path, big):
+        text = _call(db_path, "source_get", {"function_id": big, "signature_only": True, "format": "text"})["content"][0]["text"]
+        assert "Signature: def big():" in text and "step" not in text
+        data = json.loads(_call(db_path, "source_get", {"function_id": big, "lines": "6-7", "format": "json"})["content"][0]["text"])
+        assert data["lines"] == "6-7" and data["total_lines"] == 20 and data["omitted_lines"] == 0 and data["function_id"] == big
+
+    def test_more_than_ten_ids_are_refused(self, db_path):
+        result = _call(db_path, "source_get", {"function_ids": [fid("src/app.py", "main")] * 11})
+        assert result["isError"] is True and "at most 10" in result["content"][0]["text"]
+
+    def test_the_schema_offers_the_options(self):
+        properties = next(tool for tool in mcp_server._TOOLS if tool["name"] == "source_get")["inputSchema"]["properties"]
+        assert {"function_ids", "lines", "max_lines", "signature_only"} <= set(properties)
+        assert properties["function_ids"]["maxItems"] == 10 and properties["max_lines"]["minimum"] == 1
+
+
+class TestTheFullStopAndTheAroundCap:
+    """`full: true` over MCP stops at 200 lines, and its marker names the next range for `lines`; `around` without `max_lines` is cut at 80
+    lines in all (text and compact; the JSON keeps every window); an explicit `lines` range is never capped. In memory: a 450-line and a
+    300-line function inserted into the fixture's database."""
+
+    HUGE_ID = "src/huge.py::huge#00000005"
+    WIDE_ID = "src/wide.py::wide#00000006"
+    FULL_MARKER = '... 250 more lines (full stops at 200; use lines="206-305" or around="<text>" context=N) ...'
+    AROUND_MARKER = "... 220 lines omitted (raise max_lines, or narrow the pattern) ..."
+
+    @pytest.fixture
+    def functions(self, conn, db_path):
+        from drspec.db import insert_artifact
+
+        huge = "\n".join(f"step{index}()" if 0 < index < 449 else ("def huge():" if index == 0 else "return 0") for index in range(450))
+        insert_artifact(conn, function_id=self.HUGE_ID, file_path="src/huge.py", function_name="huge", signature="def huge():", body=huge,
+                        code_hash="h5", language="python", start_line=6, end_line=455)
+        wide = "\n".join(f"step{index}()" if 0 < index < 299 else ("def wide():" if index == 0 else "return 0") for index in range(300))
+        insert_artifact(conn, function_id=self.WIDE_ID, file_path="src/wide.py", function_name="wide", signature="def wide():", body=wide,
+                        code_hash="h6", language="python", start_line=6, end_line=305)
+        return self.HUGE_ID, self.WIDE_ID
+
+    def _text(self, db_path, arguments):
+        result = _call(db_path, "source_get", arguments)
+        assert result["isError"] is False, result
+        return result["content"][0]["text"]
+
+    def test_full_stops_at_200_lines_with_one_marker_naming_the_next_range(self, db_path, functions):
+        huge_id, _wide = functions
+        lines = self._text(db_path, {"function_id": huge_id, "full": True, "format": "text"}).split("\n")
+        assert lines[1] == "Lines 6-205 of 450 (the function is lines 6-455)"
+        assert lines[-2] == "205  step199()" and lines[-1] == self.FULL_MARKER
+        assert len(lines) == 2 + 200 + 1
+
+    def test_full_compact_has_the_same_marker_and_its_fields(self, db_path, functions):
+        huge_id, _wide = functions
+        text = self._text(db_path, {"function_id": huge_id, "full": True, "format": "compact"})
+        assert self.FULL_MARKER in text.split("\n")
+        assert "shown=6-205" in text.split("\n")[1] and "omitted=250" in text.split("\n")[1]
+
+    def test_the_next_range_is_read_with_lines_and_is_not_capped(self, db_path, functions):
+        huge_id, _wide = functions
+        lines = self._text(db_path, {"function_id": huge_id, "lines": "206-305", "format": "text"}).split("\n")
+        assert lines[2] == "206  step200()" and len(lines) == 2 + 100 and "omitted" not in "\n".join(lines)
+
+    def test_an_explicit_range_is_never_capped_whatever_its_size(self, db_path, functions):
+        huge_id, _wide = functions
+        text = self._text(db_path, {"function_id": huge_id, "lines": "6-455", "format": "text"})
+        assert "omitted" not in text and len(text.split("\n")) == 2 + 450
+
+    def test_around_without_max_lines_is_cut_at_80_lines_with_the_max_lines_marker(self, db_path, functions):
+        _huge, wide_id = functions
+        lines = self._text(db_path, {"function_id": wide_id, "around": "step", "format": "text"}).split("\n")
+        assert sum(1 for line in lines if line[:1].isdigit()) == 80
+        assert self.AROUND_MARKER in lines and len(lines) == 2 + 80 + 1
+
+    def test_around_with_max_lines_is_obeyed_as_given(self, db_path, functions):
+        _huge, wide_id = functions
+        text = self._text(db_path, {"function_id": wide_id, "around": "step", "max_lines": 100, "format": "text"})
+        assert "... 200 lines omitted (use --lines to read them) ..." in text.split("\n")
+
+    def test_around_in_json_keeps_all_its_windows(self, db_path, functions):
+        _huge, wide_id = functions
+        data = json.loads(self._text(db_path, {"function_id": wide_id, "around": "step", "format": "json"}))
+        assert data["omitted_lines"] == 0 and len(data["body"].split("\n")) == 300
+
+    def test_the_tool_description_says_full_stops_at_200_lines(self):
+        from drspec.mcp_server import _TOOLS
+
+        description = next(tool for tool in _TOOLS if tool["name"] == "source_get")["description"]
+        assert "`full: true` stops at 200 lines (use `lines` for more)" in description
+
+
+class TestTheDefaultCapOfALongBody:
+    """`source_get` over MCP caps a body longer than 60 lines to its first and last 30 lines (`full: true` lifts it); a body within the cap,
+    the JSON, and any call that asks for a shape keep their answers. In memory: two functions inserted into the fixture's database."""
+
+    LONG_ID = "src/long.py::long#00000003"
+    SHORT_ID = "src/short.py::short#00000004"
+    MARKER = '... 92 lines omitted (use around="<text>" context=N, lines="a-b", or full=true) ...'
+
+    @pytest.fixture
+    def functions(self, conn, db_path):
+        from drspec.db import insert_artifact
+
+        long_body = "\n".join(f"step{index}()" if 0 < index < 151 else ("def long():" if index == 0 else "return 0") for index in range(152))
+        insert_artifact(conn, function_id=self.LONG_ID, file_path="src/long.py", function_name="long", signature="def long():", body=long_body,
+                        code_hash="h3", language="python", start_line=6, end_line=157)
+        short_body = "\n".join(f"step{index}()" if 0 < index < 19 else ("def short():" if index == 0 else "return 0") for index in range(20))
+        insert_artifact(conn, function_id=self.SHORT_ID, file_path="src/short.py", function_name="short", signature="def short():", body=short_body,
+                        code_hash="h4", language="python", start_line=6, end_line=25)
+        return self.LONG_ID, self.SHORT_ID
+
+    def _text(self, db_path, arguments):
+        result = _call(db_path, "source_get", arguments)
+        assert result["isError"] is False, result
+        return result["content"][0]["text"]
+
+    def test_a_long_body_comes_back_as_its_head_and_tail_with_one_marker(self, db_path, functions):
+        long_id, _short = functions
+        lines = self._text(db_path, {"function_id": long_id, "format": "text"}).split("\n")
+        assert lines[0] == long_id and lines[1] == "Lines 6-35, 128-157 of 152 (the function is lines 6-157)"
+        assert lines[2] == "6  def long():" and lines[31] == "35  step29()"
+        assert lines[32] == self.MARKER and lines[33] == "128  step122()" and lines[-1] == "157  return 0"
+        assert len(lines) == 2 + 30 + 1 + 30
+
+    def test_full_gives_the_whole_body_with_no_marker(self, db_path, functions):
+        long_id, _short = functions
+        whole = self._text(db_path, {"function_id": long_id, "full": True, "format": "text"})
+        assert "omitted" not in whole and whole.count("step") == 150
+        assert self._text(db_path, {"function_id": long_id, "format": "text"}) != whole
+
+    def test_a_body_within_the_cap_is_the_same_text_as_full(self, db_path, functions):
+        _long, short_id = functions
+        assert self._text(db_path, {"function_id": short_id, "format": "text"}) == self._text(db_path, {"function_id": short_id, "full": True, "format": "text"})
+
+    def test_the_json_keeps_the_whole_body(self, db_path, functions):
+        long_id, _short = functions
+        data = json.loads(self._text(db_path, {"function_id": long_id, "format": "json"}))
+        assert len(data["body"].split("\n")) == 152 and "omitted_lines" not in data
+
+    def test_a_call_that_asks_for_a_shape_has_no_default_cap_on_top(self, db_path, functions):
+        long_id, _short = functions
+        lines = self._text(db_path, {"function_id": long_id, "lines": "6-7", "format": "text"}).split("\n")
+        assert lines == [long_id, "Lines 6-7 of 152 (the function is lines 6-157)", "6  def long():", "7  step1()"]
+        capped = self._text(db_path, {"function_id": long_id, "max_lines": 100, "format": "text"})
+        assert "... 52 lines omitted (use --lines to read them) ..." in capped.split("\n") and "around=" not in capped
+
+    def test_several_ids_are_capped_each_on_its_own(self, db_path, functions):
+        long_id, short_id = functions
+        text = self._text(db_path, {"function_ids": [long_id, short_id], "format": "text"})
+        assert text.count(self.MARKER) == 1 and "Lines 6-35, 128-157 of 152" in text and "step18()" in text
+
+    def test_the_compact_form_is_capped_too_with_its_fields(self, db_path, functions):
+        long_id, _short = functions
+        text = self._text(db_path, {"function_id": long_id, "format": "compact"})
+        assert text.startswith("~S") and self.MARKER in text.split("\n")
+        assert "shown=6-35, 128-157" in text.split("\n")[1] and "omitted=92" in text.split("\n")[1]
+
+    def test_full_with_a_shape_is_an_error(self, db_path, functions):
+        long_id, _short = functions
+        result = _call(db_path, "source_get", {"function_id": long_id, "full": True, "lines": "1-2"})
+        assert result["isError"] is True and "full is the whole body" in result["content"][0]["text"]
+
+    def test_a_one_element_function_ids_list_is_answered(self, db_path, functions):
+        _long, short_id = functions
+        text = self._text(db_path, {"function_ids": [short_id], "format": "text"})
+        assert "step18()" in text and "omitted" not in text
+
+    def test_the_schema_has_full_and_names_the_cap(self):
+        tool = next(tool for tool in mcp_server._TOOLS if tool["name"] == "source_get")
+        assert tool["inputSchema"]["properties"]["full"]["type"] == "boolean"
+        assert "60 lines" in tool["description"] and "full: true" in tool["description"]
+
+
+class TestYamlHitsOverMcp:
+    """A yaml config line in a lines search: its hit has no function and says `yaml` (JSON: `kind`; compact: the function column; text: a
+    `[yaml]` suffix), and the search reads the file as it is now."""
+
+    def _yaml(self, db_path, conn, monkeypatch):
+        monkeypatch.chdir(db_path.parent.parent)
+        (db_path.parent.parent / "config").mkdir(exist_ok=True)
+        (db_path.parent.parent / "config" / "app.yaml").write_text("engine:\n  max_load: 7\n")
+        conn.execute("INSERT INTO config_files (file_path, keys, problem, skipped) VALUES ('config/app.yaml', 1, NULL, NULL)")
+
+    def test_json_adds_the_yaml_hit_with_its_kind(self, db_path, conn, monkeypatch):
+        self._yaml(db_path, conn, monkeypatch)
+        hits = json.loads(_call(db_path, "search", {"pattern": "max_load", "lines": True, "format": "json"})["content"][0]["text"])["hits"]
+        assert hits == [{"file_path": "config/app.yaml", "line": 2, "text": "  max_load: 7", "function_id": None, "kind": "yaml"}]
+
+    def test_the_compact_form_or_the_text_marks_the_yaml_line(self, db_path, conn, monkeypatch):
+        self._yaml(db_path, conn, monkeypatch)
+        text = _call(db_path, "search", {"pattern": "max_load", "lines": True, "format": "compact"})["content"][0]["text"]
+        assert "2\tyaml\tmax_load: 7" in text or "config/app.yaml:2:max_load: 7  [yaml]" in text  # the indent is not shown in text or compact
+
+    def test_language_yaml_selects_only_the_yaml_line(self, db_path, conn, monkeypatch):
+        self._yaml(db_path, conn, monkeypatch)
+        text = _call(db_path, "search", {"pattern": "max_load", "lines": True, "language": "yaml", "format": "text"})["content"][0]["text"]
+        assert "config/app.yaml:2:max_load: 7  [yaml]" in text and "src/" not in text

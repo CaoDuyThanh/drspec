@@ -33,11 +33,12 @@ from drspec.core.call_resolver import (
     resolve_calls,
 )
 from drspec.core.carry_over import plan_pairs, restore_snapshots, take_snapshots
+from drspec.core.python_scope import FileScopes
 from drspec.core.cpp_resolver import CppIndex, MemberAccess, build_cpp_index, resolve_cpp_calls
 from drspec.core.js_modules import load_config as load_js_config
 from drspec.core.file_records import is_packed, pack, unpack
 from drspec.core.languages import is_c_family, suffixes_of
-from drspec.core.js_resolver import JS_LANGUAGES, JsIndex, build_js_index, resolve_js_calls
+from drspec.core.js_resolver import JS_LANGUAGES, JsIndex, build_js_index, resolve_js_calls, resolve_js_values
 from drspec.core import rust_reach
 from drspec.core.provenance import IMPORTS_SIG_KEY, imports_digest
 from drspec.core.rust_resolver import RustIndex, build_rust_index, resolve_rust_calls
@@ -55,6 +56,7 @@ from drspec.core.project_facts import (
     resolve_name_imports,
 )
 from drspec.core.reference_resolver import (
+    resolve_function_values,
     PropertyReadSite,
     ReferenceResolutionInput,
     ResolvedReference,
@@ -94,6 +96,7 @@ from drspec.parsers.models import (
     RawNameImport,
     RawMemberAccess,
     RawPropertyRead,
+    RawSymbolRead,
 )
 
 CodeHashCache = "dict[str, str | None]"
@@ -360,8 +363,13 @@ def sync_scan_results(
     set_config(conn, "scan:symbols", symbols)
     set_config(conn, "scan:resolver_version", resolver_identity)
     set_config(conn, "scan:hash_strategy", HASH_STRATEGY)
-    _sync_edges(conn, list(callers.values()), functions_by_file, file_imports, deep_scan, embed, stats, code_hash_cache, infer_by_name=infer_by_name)
-    _sync_references(conn, list(callers.values()), embed, stats, code_hash_cache, file_imports)
+    python_names = _PythonNames(conn, functions_by_file, file_imports)
+    value_refs: dict = {}  # the JavaScript, TypeScript and Rust functions' values, found while their calls are resolved
+    _sync_edges(conn, list(callers.values()), functions_by_file, file_imports, deep_scan, embed, stats, code_hash_cache, python_names, infer_by_name=infer_by_name, value_refs=value_refs)
+    _sync_references(
+        conn, list(callers.values()), embed, stats, code_hash_cache, file_imports,
+        values_of=lambda func: value_refs.get(func.function_id) or python_names.function_values(func),
+    )
     if embed:
         _backfill_embeddings(conn, {f.function_id for f in functions}, stats)
 
@@ -565,7 +573,7 @@ def _rust_function_names(old: dict[str, tuple], new: dict[str, tuple]) -> set[st
 MENTIONS_PREFIX = "scan:mentions:"
 
 #: Part of the resolver's identity: raising it re-resolves every call of every project on its next publish.
-RESOLVER_VERSION = "scoped-classes:v4"  # v4: a C++ name with several definitions is the one the file sees (its includes, then its folder), not dropped for everyone; v3: Rust files record what they mention; v2: C++ receivers typed from bases, fields, return types, `auto`, elements, lambdas; v3: Rust files record what they mention (one full re-resolution writes it)
+RESOLVER_VERSION = "scoped-classes:v9"  # v9: a Rust blanket impl `impl<R: Trait> Other for R` applies to every type with the bound: a `self.m()` in its methods is a call through the bound traits (each implementer's method, AMBIGUOUS), and `x.m()` on a type that implements the bound gets the blanket method when the type has no method of that name; v8: a Rust bare name the function binds itself (a parameter, a let, a closure, match, if-let or for pattern) is not a call to a function of that name, and a function used as a value (an argument, a struct field, an array or tuple element, a let, a constant's element read through the constant) gets a reference; v7: a JavaScript/TypeScript bare name means a function of its lexical scope (a function nested in the caller or in an enclosing function, the caller's own nested functions included), a parameter/local/catch/destructured name hides it, and a function used as a value (or read through a module-level array/object) gets a reference; v6: a Python bare name means a function of its lexical scope (a nested function), a local hides it, a function used as a value (or read through a module container) gets a reference; v5:a Rust receiver is typed from its callee's return type, a tuple, Some/Ok, a for loop or an Fn-bound closure parameter, and an unknown one falls back to the project's one method of that name (INFERRED, with `resolve.infer_by_unique_name`); v4:a C++ name with several definitions is the one the file sees (its includes, then its folder), not dropped for everyone; v3: Rust files record what they mention; v2: C++ receivers typed from bases, fields, return types, `auto`, elements, lambdas; v3: Rust files record what they mention (one full re-resolution writes it)
 INFER_SUFFIX = "+infer-by-name"  # with `resolve.infer_by_unique_name` on, a C++ call on an untyped receiver gets an INFERRED edge (T-46)
 
 #: A name no function has: put among the changed names when the classes or return types of a C or C++ file changed,
@@ -694,7 +702,7 @@ def _imports_rows(file_path: str, imports_dict: dict) -> list:
 _RECORD_DEFAULTS = {
     "parent": None, "decorators": [], "is_method": False, "is_async": False, "is_property": False, "calls": [],
     "property_reads": [], "symbol_reads": [], "first_param_name": None, "declared_param_types": {}, "parameter_tokens": [],
-    "member_accesses": [],
+    "member_accesses": [], "local_names": [], "module_containers": {},
 }
 
 
@@ -736,6 +744,7 @@ def _restore_function(row: dict, file_path: str, language: Optional[str]) -> tup
     row["calls"] = [RawCall(**r) for r in row["calls"]]
     row["property_reads"] = [RawPropertyRead(**r) for r in row["property_reads"]]
     row["member_accesses"] = [RawMemberAccess(**r) for r in row["member_accesses"]]
+    row["symbol_reads"] = [RawSymbolRead(**r) for r in row["symbol_reads"]]
     row.pop("symbols_hash", None)
     return ScannedFunction(**row), stored_hash
 
@@ -945,6 +954,48 @@ def _sync_nodes(
     return changed_or_new
 
 
+class _PythonNames:
+    """What a Python file's functions can mean by a bare name, for one publish: the file's lexical scopes (its nested functions),
+    its module's own functions, and what its imports bind. The same tables serve the calls and the function values of a file."""
+
+    def __init__(self, conn: duckdb.DuckDBPyConnection, functions_by_file: dict, file_imports: dict) -> None:
+        self._conn = conn
+        self._functions_by_file = functions_by_file
+        self._file_imports = file_imports
+        self._facts_cache: dict = {}
+        self._scopes: dict[str, FileScopes] = {}
+        self._module: dict[str, dict[str, list[str]]] = {}
+        self._imported: dict[str, dict[str, list[str]]] = {}
+
+    def lexical(self, func: ScannedFunction):
+        """`(functions visible by name, shadowed names)` for a call or a read in `func` (`python_scope.FileScopes.lexical`)."""
+        scopes = self._scopes.get(func.file_path)
+        if scopes is None:
+            scopes = self._scopes[func.file_path] = FileScopes(self._functions_by_file.get(func.file_path, []))
+        return scopes.lexical(func)
+
+    def function_values(self, func: ScannedFunction) -> list:
+        """The references from `func` to the functions it uses as values (see `reference_resolver.resolve_function_values`)."""
+        if func.language != "python" or not func.symbol_reads:
+            return []
+        lexical_functions, shadowed = self.lexical(func)
+        module = self._module.get(func.file_path)
+        if module is None:
+            module = self._module[func.file_path] = {
+                name: sorted(set(ids)) for name, ids in _build_same_file_functions(self._functions_by_file.get(func.file_path, [])).items()
+            }
+        imported = self._imported.get(func.file_path)
+        if imported is None:
+            imports = self._file_imports.get(func.file_path)
+            imported = self._imported[func.file_path] = resolve_name_imports(
+                self._conn, imports.name_imports if imports else [], self._facts_cache,
+            )
+        return resolve_function_values(
+            [(read.name, read.text) for read in func.symbol_reads],
+            lexical_functions, shadowed, module, imported, func.module_containers,
+        )
+
+
 def _sync_edges(
     conn: duckdb.DuckDBPyConnection,
     callers_to_resolve: list[ScannedFunction],
@@ -954,7 +1005,9 @@ def _sync_edges(
     embed: bool,
     stats: SyncStats,
     code_hash_cache: dict,
+    python_names: "_PythonNames",
     infer_by_name: bool = False,
+    value_refs: Optional[dict] = None,
 ) -> None:
     """For every function in `callers_to_resolve`, refresh edges where
     it's the callee, then diff its own outgoing calls as the caller.
@@ -1011,6 +1064,7 @@ def _sync_edges(
     edge_rows = _EdgeRows(conn, "dependencies", "call_site", EdgeRecord, [f.function_id for f in callers_to_resolve])
     overloads: dict = {}  # which stored functions have an overload, filled when first asked
     same_file_cache: dict[str, dict] = {}
+    js_scopes: dict[str, FileScopes] = {}
 
     for func in callers_to_resolve:
         # Always a cache hit: _sync_nodes populates this entry for every function it processes.
@@ -1038,10 +1092,17 @@ def _sync_edges(
         if func.language in JS_LANGUAGES:
             if js_index is None:
                 js_index = build_js_index(conn, js_facts_for, list_scanned_file_paths(conn), _js_config(conn))
+            # The names a JS function's scope chain binds (its nested functions, its parameters and locals): the same lexical
+            # rule as Python's, from the functions of its file (see `python_scope.FileScopes`).
+            if func.file_path not in js_scopes:
+                js_scopes[func.file_path] = FileScopes(functions_by_file.get(func.file_path, []))
+            lexical, shadowed = js_scopes[func.file_path].lexical(func)
             outcome = resolve_js_calls(
                 func.function_id, func.file_path, func.calls, func.declared_param_types, js_index,
-                caller_class=func.parent if func.is_method else None,
+                caller_class=func.parent if func.is_method else None, lexical=lexical, shadowed=shadowed,
             )
+            if value_refs is not None:  # the functions it uses as values (`references`), read by _sync_references
+                value_refs[func.function_id] = resolve_js_values(func.file_path, func.symbol_reads, func.module_containers, lexical, shadowed, js_index)
             unresolved_js[func.function_id] = outcome.unresolved
             _remember_names(func, outcome.unresolved, names_js)
             _sync_caller_edges(conn, func.function_id, caller_hash, outcome.resolved, deep_scan, embed, stats, code_hash_cache, edge_rows, overloads)
@@ -1050,7 +1111,13 @@ def _sync_edges(
         if func.language == "rust":
             if rust_index is None:
                 rust_index = build_rust_index(conn, js_facts_for, list_scanned_file_paths(conn), _project_root(conn))
-            outcome = resolve_rust_calls(func.function_id, func.file_path, func.calls, func.declared_param_types, rust_index)
+                rust_index.infer_by_name = infer_by_name  # (the unique-name fallback of a method call, as for C++)
+            outcome = resolve_rust_calls(
+                func.function_id, func.file_path, func.calls, func.declared_param_types, rust_index,
+                symbol_reads=func.symbol_reads, module_containers=func.module_containers,
+            )
+            if value_refs is not None:  # the functions it uses as values (`references`), read by _sync_references
+                value_refs[func.function_id] = outcome.references
             unresolved_rust[func.function_id] = outcome.unresolved
             _remember_names(func, outcome.unresolved, names_rust)
             _sync_caller_edges(conn, func.function_id, caller_hash, outcome.resolved, deep_scan, embed, stats, code_hash_cache, edge_rows, overloads)
@@ -1071,13 +1138,16 @@ def _sync_edges(
                 member_accesses=[MemberAccess(a.receiver, a.member, a.kind, a.line, a.text, a.call_receiver, a.call_name, a.arg_index, a.written_through) for a in func.member_accesses],
                 members_out=members,
             )
-            member_rows[func.function_id] = [(m.owner_class, m.member, m.kind, func.file_path, m.line, m.site, m.receiver, m.written_through) for m in members]
+            member_rows[func.function_id] = [(m.owner_class, m.member, m.kind, func.file_path, m.line, m.site, m.receiver, m.written_through, m.reason or None) for m in members]
             _sync_caller_edges(conn, func.function_id, caller_hash, resolved, deep_scan, embed, stats, code_hash_cache, edge_rows, overloads, inferred_in_scope=True)
             continue
 
+        lexical_functions, shadowed_names = python_names.lexical(func) if func.language == "python" else ({}, frozenset())
         resolved = resolve_calls(
             ResolutionInput(
                 caller_id=func.function_id,
+                lexical_functions=lexical_functions,
+                shadowed_names=shadowed_names,
                 call_sites=[CallSite(receiver=c.receiver, name=c.name, text=c.text) for c in func.calls],
                 caller_parent=class_identity(func.file_path, func.parent) if func.is_method and func.parent else None,
                 bare_calls_imply_self=is_c_family(func.language),
@@ -1391,6 +1461,7 @@ def _sync_references(
     stats: SyncStats,
     code_hash_cache: dict,
     file_imports: dict[str, FileImports],
+    values_of=None,
 ) -> None:
     """`_sync_edges` counterpart for the separate `code_references` table:
     for every function in `callers_to_resolve`, refresh reference rows
@@ -1429,6 +1500,8 @@ def _sync_references(
                 declared_types=bind_declared_types(conn, func.file_path, file_imports.get(func.file_path), func.declared_param_types, properties_by_name, facts_cache),
             )
         )
+        if values_of is not None:
+            resolved = resolved + values_of(func)  # functions the caller uses as values (a reference, like a property read)
         _sync_caller_references(conn, func.function_id, caller_hash, resolved, embed, stats, code_hash_cache, reference_rows)
     if reference_rows is not None:
         reference_rows.flush()

@@ -1019,7 +1019,7 @@ def replace_member_references(conn: duckdb.DuckDBPyConnection, caller_id: str, r
     unique = {_key(row): _full(row) for row in rows}
     if unique:
         conn.executemany(
-            "INSERT INTO member_references (caller_id, owner_class, member, kind, file_path, line, site, receiver, written_through) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO member_references (caller_id, owner_class, member, kind, file_path, line, site, receiver, written_through, reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [[caller_id, *row] for row in unique.values()],
         )
 
@@ -1027,7 +1027,7 @@ def replace_member_references(conn: duckdb.DuckDBPyConnection, caller_id: str, r
 def _full(row: Sequence[Any]) -> tuple:
     """A member reference row as stored: the seven columns, and `written_through` ('' for a row given without it)."""
     owner, member, kind, file_path, line, site, receiver, *rest = row
-    return (owner, member, kind, file_path, line, site, receiver, rest[0] if rest else "")
+    return (owner, member, kind, file_path, line, site, receiver, rest[0] if rest else "", rest[1] if len(rest) > 1 else None)
 
 
 def _key(row: Sequence[Any]) -> tuple:
@@ -1051,7 +1051,7 @@ def replace_member_references_many(conn: duckdb.DuckDBPyConnection, rows_by_call
         rows.extend([caller, *row] for row in unique.values())
     for start in range(0, len(rows), 2000):
         conn.executemany(
-            "INSERT INTO member_references (caller_id, owner_class, member, kind, file_path, line, site, receiver, written_through) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO member_references (caller_id, owner_class, member, kind, file_path, line, site, receiver, written_through, reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             rows[start : start + 2000],
         )
 

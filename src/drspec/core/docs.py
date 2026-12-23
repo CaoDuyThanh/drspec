@@ -326,11 +326,6 @@ def _words_of(raw_keywords: Optional[str]) -> List[str]:
         return []
 
 
-def _document_frequency(conn: duckdb.DuckDBPyConnection) -> Tuple[Dict[str, int], int]:
-    table = DocumentFrequency.from_database(conn)
-    return table.frequency, table.count
-
-
 def _link_section(
     conn: duckdb.DuckDBPyConnection,
     section_key: str,

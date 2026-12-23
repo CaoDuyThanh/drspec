@@ -146,10 +146,6 @@ def pointee(text: str) -> str:
         text = args[0]
 
 
-def last_component(name: str) -> str:
-    return name.rsplit("::", 1)[-1]
-
-
 #: One step of a receiver expression: the name and what follows it, each `()` (a call) or `[]` (an index).
 Step = Tuple[str, List[str]]
 

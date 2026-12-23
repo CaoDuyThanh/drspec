@@ -3,8 +3,14 @@
 A call is tied to a function through what the file says about names, never through the call's
 spelling alone:
 
-1. a bare call is a function declared in the caller (nested), in its namespace, or at the top of
-   its file, or a name the file imported (named, default, aliased, `require`, re-exported);
+1. a bare call is a function declared in the caller or in a function the caller is nested in (the
+   lexical scope, `python_scope.FileScopes`; a parameter, a local or a loop/catch/destructured name of
+   that chain hides a function of the same name), in its namespace, at the top of its file, or a name
+   the file imported (named, default, aliased, `require`, re-exported). A bare name read as a value (an
+   argument, an element of an array or object, a return value, an assignment, a default value, a JSX
+   prop) is a `references` edge (`resolve_js_values`), and a module-level array or object read by name
+   gives the functions it holds. Hoisting is not modelled: a use before a declaration means the same
+   function as the declaration;
 2. `new X(...)` and `<X />` name a class (its `constructor`) or a component;
 3. `ns.f()` where `ns` is a namespace import, a class (static member), an object literal, a
    TypeScript namespace or a `require`d module;
@@ -28,6 +34,7 @@ from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 from drspec.core.identity import qualified_name
 from drspec.core.js_modules import JsConfig, resolve_module
 from drspec.core.call_resolver import ResolvedCall
+from drspec.core.reference_resolver import ResolvedReference, resolve_function_values
 
 JS_LANGUAGES = ("javascript", "typescript", "tsx")
 _RANK = {"AMBIGUOUS": 0, "INFERRED": 1, "EXTRACTED": 2}
@@ -217,6 +224,8 @@ class Resolution:
     resolved: List[ResolvedCall] = field(default_factory=list)
     unresolved: Dict[str, str] = field(default_factory=dict)
     """call text -> why it was not tied to a function (one of UNRESOLVED_REASONS)."""
+    references: List[ResolvedReference] = field(default_factory=list)
+    """Rust: the functions the function uses as values (`resolve_rust_calls`); JavaScript's come from `resolve_js_values`."""
 
 
 def resolve_js_calls(
@@ -226,8 +235,15 @@ def resolve_js_calls(
     declared_types: Dict[str, str],
     index: JsIndex,
     caller_class: Optional[str] = None,
+    lexical: Optional[Dict[str, List[str]]] = None,
+    shadowed: frozenset = frozenset(),
 ) -> Resolution:
-    """Resolve every call of one function. `calls` are `RawCall`-like objects with `receiver`, `name`, `text`, `kind`."""
+    """Resolve every call of one function. `calls` are `RawCall`-like objects with `receiver`, `name`, `text`, `kind`.
+
+    `lexical` maps a bare name to the functions it means in the caller's scope chain (the functions declared in the caller and in
+    each function it is nested in, from `python_scope.FileScopes`), and `shadowed` names what the chain binds otherwise (a
+    parameter, a local, a loop or catch variable, a destructured name): a bare call on such a name is no call to a function."""
+    lexical = lexical or {}
     result = Resolution()
     caller_qualified = qualified_name(caller_id)
     scopes: List[str] = []  # enclosing function and namespace names, innermost first; a class is not a scope for a bare call
@@ -301,8 +317,12 @@ def resolve_js_calls(
         found: List[Tuple[str, str]] = []
         reason = "not found"
 
-        if receiver is None:
-            # nested function, namespace sibling, top-level function, import
+        if receiver is None and name in lexical:  # a function the caller, or a function it is nested in, declares: the nearest one
+            found = _targets(lexical[name])
+        elif receiver is None and name in shadowed:  # a parameter or a local of the chain: not the module's function of the name
+            found = []
+        elif receiver is None:
+            # namespace sibling, top-level function, import
             local_ids: List[str] = []
             for scope in scopes:
                 local_ids = index.by_qualified.get((caller_file, f"{scope}.{name}"), [])
@@ -369,6 +389,29 @@ def resolve_js_calls(
             result.unresolved[text] = reason
     result.resolved = [ResolvedCall(callee_id=callee, call_site="; ".join(sites), confidence=confidence[callee]) for callee, sites in by_callee.items()]
     return result
+
+
+def resolve_js_values(
+    caller_file: str,
+    symbol_reads: List,
+    module_containers: Dict[str, List[str]],
+    lexical: Dict[str, List[str]],
+    shadowed: frozenset,
+    index: JsIndex,
+) -> List[ResolvedReference]:
+    """The functions a JavaScript or TypeScript function uses as values: a bare name it reads (not a call, not an object key, not a
+    type) that means a function in its scope chain or at the top of its file, or an import, gets a `references` edge; a module-level
+    array or object it reads gives the functions it holds (see `reference_resolver.resolve_function_values`)."""
+    names = {read.name for read in symbol_reads}
+    names.update(held for members in module_containers.values() for held in members)
+    module_functions: Dict[str, List[str]] = {}
+    for name in names:
+        ids = [i for entity in index.local(caller_file, name) if entity[0] == "fn" for i in index.by_qualified.get((entity[1], entity[2]), [])]
+        if ids:
+            module_functions[name] = sorted(set(ids))
+    return resolve_function_values(
+        [(read.name, read.text) for read in symbol_reads], lexical, shadowed, module_functions, {}, module_containers,
+    )
 
 
 def build_js_index(conn, facts_of: Callable[[str], dict], known_files: Iterable[str], config: Optional[JsConfig] = None) -> JsIndex:

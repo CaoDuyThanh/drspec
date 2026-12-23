@@ -301,3 +301,4 @@ class TestVerifyIntegration:
         data = json.loads(result.stdout)["data"]
         assert data["passed"] is False
         assert data["failed_invariant"]["name"] == "non_empty"  # the first invariant that fails is named
+

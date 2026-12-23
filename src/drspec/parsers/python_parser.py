@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Optional
+from dataclasses import dataclass, field
+from typing import Callable, Optional
 
 import tree_sitter_python as tspython
 from tree_sitter import Language, Parser, Node
@@ -74,6 +75,10 @@ class PythonParser:
         # a `try`, or a later definition of the same name) are told apart by the scanner, which gives the last one the
         # identifier the single definition had and the others their own.
         result.functions = raw_functions
+        containers = self._module_containers(tree.root_node)
+        if containers:
+            for func in raw_functions:
+                func.module_containers = containers
 
         # A separate pass over the whole tree, not scoped to any one function.
         self._extract_imports(tree.root_node, result.name_imports, result.module_imports)
@@ -269,7 +274,89 @@ class PythonParser:
             declared_param_types=declared_param_types,
             parameter_tokens=python_parameter_tokens(node),
             has_error=node.has_error,
+            local_names=self._local_names(node),
         )
+
+    def _local_names(self, node: Node) -> list[str]:
+        """The names bound in a function's own scope (see `ExtractedFunction.local_names`). A nested function, a class and a
+        lambda are their own scopes: not walked, and a nested definition's name is a child of this function, not a binding."""
+        names: set[str] = set(self._collect_parameter_names(node))
+        outer: set[str] = set()
+        body = node.child_by_field_name("body")
+        if body is not None:
+            self._bind_names(body, names, outer)
+        return sorted(names - outer)
+
+    def _bind_names(self, node: Node, names: set[str], outer: set[str]) -> None:
+        for child in node.children:
+            kind = child.type
+            if kind in ("function_definition", "class_definition", "lambda"):
+                continue
+            if kind in ("global_statement", "nonlocal_statement"):
+                outer.update(c.text.decode("utf8") for c in child.children if c.type == "identifier")
+                continue
+            if kind in ("assignment", "augmented_assignment", "for_statement", "for_in_clause"):
+                self._target_names(child.child_by_field_name("left"), names)
+            elif kind == "named_expression":
+                self._target_names(child.child_by_field_name("name"), names)
+            elif kind == "as_pattern":
+                named = [c for c in child.children if c.is_named]
+                if named:
+                    self._target_names(named[-1], names)
+            elif kind in ("import_statement", "import_from_statement"):
+                self._import_names(child, names)
+            self._bind_names(child, names, outer)
+
+    def _target_names(self, node: Optional[Node], names: set[str]) -> None:
+        """The plain names of an assignment target: `a`, `(a, b)`, `[a, *rest]`; not an attribute or a subscript."""
+        if node is None:
+            return
+        if node.type == "identifier":
+            names.add(node.text.decode("utf8"))
+        elif node.type in ("pattern_list", "tuple_pattern", "list_pattern", "tuple", "list", "expression_list", "list_splat_pattern", "list_splat", "parenthesized_expression"):
+            for child in node.children:
+                self._target_names(child, names)
+
+    def _import_names(self, node: Node, names: set[str]) -> None:
+        """The names an import binds: `import a.b` binds `a`, `import x as y` binds `y`, `from m import z as w` binds `w`."""
+        module = node.child_by_field_name("module_name")
+        for child in node.children:
+            if child.type == "aliased_import":
+                alias = child.child_by_field_name("alias")
+                if alias is not None:
+                    names.add(alias.text.decode("utf8"))
+            elif node.type == "import_statement" and child.type == "dotted_name":
+                first = next((c for c in child.children if c.type == "identifier"), None)
+                if first is not None:
+                    names.add(first.text.decode("utf8"))
+            elif node.type == "import_from_statement" and child.type in ("identifier", "dotted_name"):
+                if module is None or child.start_byte != module.start_byte:
+                    names.add(child.text.decode("utf8"))
+
+    def _module_containers(self, root: Node) -> dict[str, list[str]]:
+        """`NAME = (f, g)`, a list, a set, or a dict's values, at module level: the bare names each container holds (a function
+        that reads `NAME` is taken to read those, see `reference_resolver.resolve_function_values`)."""
+        containers: dict[str, list[str]] = {}
+        for statement in root.children:
+            if statement.type != "expression_statement":
+                continue
+            assignment = next((c for c in statement.children if c.type == "assignment"), None)
+            if assignment is None:
+                continue
+            left = assignment.child_by_field_name("left")
+            right = assignment.child_by_field_name("right")
+            if left is None or left.type != "identifier" or right is None:
+                continue
+            if right.type in ("tuple", "list", "set"):
+                elements = [c for c in right.children if c.is_named]
+            elif right.type == "dictionary":
+                elements = [pair.child_by_field_name("value") for pair in right.children if pair.type == "pair"]
+            else:
+                continue
+            held = [e.text.decode("utf8") for e in elements if e is not None and e.type == "identifier"]
+            if held:
+                containers[left.text.decode("utf8")] = held
+        return containers
 
     def _get_signature(self, node: Node, source_code: str) -> str:
         """Extract the function signature (def line).
@@ -582,6 +669,7 @@ class PythonParser:
             node.type == "identifier"
             and not self._is_assignment_target(node)
             and not self._is_attribute_name_field(node)
+            and not self._is_keyword_argument_name(node)
             and node.text.decode("utf8") not in param_names
         ):
             reads.append(RawSymbolRead(name=node.text.decode("utf8"), text=self._get_node_text(node, source_code)))
@@ -606,6 +694,14 @@ class PythonParser:
             and attribute_field.start_byte == node.start_byte
             and attribute_field.end_byte == node.end_byte
         )
+
+    def _is_keyword_argument_name(self, node: Node) -> bool:
+        """True if `node` is the `name` of a keyword argument (`key` in `sorted(x, key=f)`): a name for the callee, not a read."""
+        parent = node.parent
+        if parent is None or parent.type != "keyword_argument":
+            return False
+        name_field = parent.child_by_field_name("name")
+        return name_field is not None and name_field.start_byte == node.start_byte and name_field.end_byte == node.end_byte
 
     def _extract_param_facts(self, node: Node) -> tuple[Optional[str], dict[str, str]]:
         """From a `function_definition` node's `parameters`, get the first
@@ -748,3 +844,140 @@ class PythonParser:
         # relative_import: child dots (import_prefix) + optional dotted_name
         dotted = self._get_child_by_type(node, "dotted_name")
         return dotted.text.decode("utf8") if dotted is not None else "."
+
+    def member_accesses(self, source_code: str, name: str) -> Optional["MemberFacts"]:
+        """The accesses of the attribute `name` in a file (`receiver.name`, a method call excluded), and the classes whose body declares
+        it. None when the file does not parse cleanly (the caller leaves the file out). Read from the file's text as given."""
+        raw = source_code.encode("utf8")
+        tree = self._parser.parse(raw)
+        if tree.root_node.has_error:
+            return None
+
+        def text(node: Node) -> str:
+            return raw[node.start_byte:node.end_byte].decode("utf8", "replace")
+
+        facts = MemberFacts()
+        stack = [tree.root_node]
+        while stack:
+            node = stack.pop()
+            if node.type == "class_definition" and _body_declares(node, name, text):
+                facts.declared.add(text(node.child_by_field_name("name")))
+            elif node.type == "attribute":
+                attribute = node.child_by_field_name("attribute")
+                if attribute is not None and text(attribute) == name and not _is_method_call(node):
+                    facts.accesses.append(_member_access(node, text))
+            stack.extend(node.children)
+        return facts
+
+
+@dataclass(frozen=True)
+class RawMemberAccess:
+    """One `receiver.NAME` of a Python file: its line, the text of the receiver (`db_file.tasks`), its kind (`read`, `write`, `readwrite`
+    for an augmented assignment, `delete`), and the class when the receiver is the first parameter (`self`/`cls`) of a method of that class."""
+
+    line: int
+    receiver: str
+    kind: str
+    self_class: Optional[str]
+
+
+@dataclass
+class MemberFacts:
+    """The accesses of one name in one file, and the classes whose body declares the name (an assignment or a method of that name)."""
+
+    accesses: list[RawMemberAccess] = field(default_factory=list)
+    declared: set[str] = field(default_factory=set)
+
+
+_TARGET_WRAPPERS = ("pattern_list", "tuple_pattern", "list_pattern", "parenthesized_expression")
+
+
+def _is_method_call(node: Node) -> bool:
+    """Whether the attribute `node` is the function of a call (`x.NAME(...)`): a call, not a data access."""
+    parent = node.parent
+    return parent is not None and parent.type == "call" and parent.child_by_field_name("function") == node
+
+
+def _access_kind(node: Node) -> str:
+    """write for an assignment, annotated assignment or `for` target; readwrite for an augmented assignment; delete for `del`; read otherwise."""
+    current = node
+    while current.parent is not None and current.parent.type in _TARGET_WRAPPERS:
+        current = current.parent
+    parent = current.parent
+    if parent is None:
+        return "read"
+    if parent.type == "assignment" and parent.child_by_field_name("left") == current:
+        return "write"
+    if parent.type == "augmented_assignment" and parent.child_by_field_name("left") == current:
+        return "readwrite"
+    if parent.type == "for_statement" and parent.child_by_field_name("left") == current:
+        return "write"
+    if parent.type == "delete_statement" or (parent.type == "expression_list" and parent.parent is not None and parent.parent.type == "delete_statement"):
+        return "delete"
+    return "read"
+
+
+def _method_of(node: Node) -> Optional[tuple[Node, Node]]:
+    """`(function, class)` of the method the node is in: the nearest function, when it is defined directly in a class body (decorated or
+    not). None for a module-level function, a function nested in another, or no function at all."""
+    current = node.parent
+    while current is not None and current.type != "function_definition":
+        current = current.parent
+    if current is None:
+        return None
+    holder = current.parent
+    if holder is not None and holder.type == "decorated_definition":
+        holder = holder.parent
+    if holder is None or holder.type != "block" or holder.parent is None or holder.parent.type != "class_definition":
+        return None
+    return current, holder.parent
+
+
+def _first_parameter(function: Node, text: Callable[[Node], str]) -> Optional[str]:
+    """The name of a method's first parameter (`self`, `cls`), when it is a plain or annotated name."""
+    parameters = function.child_by_field_name("parameters")
+    if parameters is None or not parameters.named_children:
+        return None
+    first = parameters.named_children[0]
+    if first.type == "identifier":
+        return text(first)
+    if first.type in ("typed_parameter", "default_parameter", "typed_default_parameter") and first.named_children:
+        head = first.named_children[0]
+        return text(head) if head.type == "identifier" else None
+    return None
+
+
+def _member_access(node: Node, text: Callable[[Node], str]) -> RawMemberAccess:
+    """The access `node` (an attribute node) as a `RawMemberAccess`: its class when the receiver is the first parameter of the method."""
+    receiver = node.child_by_field_name("object")
+    self_class = None
+    method = _method_of(node)
+    if method is not None and receiver is not None and receiver.type == "identifier":
+        function, class_node = method
+        if text(receiver) == _first_parameter(function, text):
+            self_class = text(class_node.child_by_field_name("name"))
+    return RawMemberAccess(
+        line=node.start_point[0] + 1,
+        receiver=text(receiver) if receiver is not None else "",
+        kind=_access_kind(node),
+        self_class=self_class,
+    )
+
+
+def _body_declares(class_node: Node, name: str, text: Callable[[Node], str]) -> bool:
+    """Whether the body of a class assigns `name` (`name = ...`, `name: T = ...`) or defines a method of that name."""
+    body = class_node.child_by_field_name("body")
+    if body is None:
+        return False
+    for statement in body.named_children:
+        target = statement.child_by_field_name("definition") if statement.type == "decorated_definition" else statement
+        if target is None:
+            continue
+        if target.type == "function_definition" and text(target.child_by_field_name("name")) == name:
+            return True
+        if target.type == "expression_statement":
+            for child in target.named_children:
+                left = child.child_by_field_name("left") if child.type == "assignment" else None
+                if left is not None and left.type == "identifier" and text(left) == name:
+                    return True
+    return False
