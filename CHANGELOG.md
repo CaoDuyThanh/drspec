@@ -41,7 +41,7 @@ Existing indexes are re-read automatically after the upgrade. Run `drspec scan -
 - Upgrading while the worker is busy no longer interrupts its scan.
 - OpenCV-style YAML files are read.
 - Removed or ignored files no longer leave stale entries behind.
-- DuckDB is limited to below 1.5, because scans fail after a function rename on DuckDB 2.0.
+- DuckDB is limited to below 1.5 (below 1.3 on Python 3.8), because scans fail after a function rename on DuckDB 2.0, and 1.3 has to be compiled on 3.8.
 
 **Removed**
 - The `prefer_drspec` hook.
