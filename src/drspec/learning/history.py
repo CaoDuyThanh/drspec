@@ -1,11 +1,4 @@
-"""Learning history storage and queries.
-
-This module provides functionality to:
-- Store learning events from bug analysis
-- Query learning history
-- Track contract modifications
-- Generate analytics on learning effectiveness
-"""
+"""Learning history storage and queries."""
 
 from __future__ import annotations
 
@@ -18,8 +11,7 @@ import duckdb
 from drspec.learning.patterns import PatternType
 
 
-# Schema for learning history table
-# Note: DuckDB requires explicit sequence for auto-increment
+# DuckDB has no auto-increment; the sequence provides it explicitly.
 LEARNING_HISTORY_SCHEMA = """
 CREATE SEQUENCE IF NOT EXISTS learning_history_seq;
 
@@ -130,7 +122,6 @@ def insert_learning_event(
     Returns:
         The ID of the inserted event.
     """
-    # Ensure schema exists
     init_learning_schema(conn)
 
     result = conn.execute(
@@ -145,7 +136,7 @@ def insert_learning_event(
         """,
         [
             event.commit_sha,
-            event.commit_message[:500] if event.commit_message else None,  # Truncate
+            event.commit_message[:500] if event.commit_message else None,
             event.function_id,
             event.pattern_type.value if event.pattern_type else None,
             event.pattern_description[:1000] if event.pattern_description else None,
@@ -229,10 +220,8 @@ def get_learning_stats(
     Returns:
         Dictionary with learning statistics.
     """
-    # Ensure schema exists
     init_learning_schema(conn)
 
-    # Overall counts
     counts = conn.execute(
         """
         SELECT
@@ -247,7 +236,6 @@ def get_learning_stats(
         """
     ).fetchone()
 
-    # Pattern type distribution
     pattern_dist = conn.execute(
         """
         SELECT pattern_type, COUNT(*) as count
@@ -258,15 +246,14 @@ def get_learning_stats(
         """
     ).fetchall()
 
-    # Recent activity (last 7 days)
     recent = conn.execute(
         """
         SELECT
-            DATE(created_at) as date,
+            CAST(created_at AS DATE) as date,
             COUNT(*) as events
         FROM learning_history
         WHERE created_at >= CURRENT_DATE - INTERVAL '7 days'
-        GROUP BY DATE(created_at)
+        GROUP BY CAST(created_at AS DATE)
         ORDER BY date DESC
         """
     ).fetchall()
@@ -286,108 +273,3 @@ def get_learning_stats(
             {"date": str(row[0]), "events": row[1]} for row in recent
         ],
     }
-
-
-def get_function_learning_history(
-    conn: duckdb.DuckDBPyConnection,
-    function_id: str,
-) -> Dict[str, Any]:
-    """Get learning history for a specific function.
-
-    Args:
-        conn: DuckDB connection.
-        function_id: Function ID to query.
-
-    Returns:
-        Dictionary with function-specific learning info.
-    """
-    events = get_learning_history(conn, function_id=function_id, limit=50)
-
-    if not events:
-        return {
-            "function_id": function_id,
-            "total_events": 0,
-            "patterns_detected": [],
-            "total_confidence_boost": 0.0,
-            "invariants_added": 0,
-            "invariants_validated": 0,
-        }
-
-    patterns = set()
-    total_boost = 0.0
-    invariants_added = 0
-    invariants_validated = 0
-
-    for event in events:
-        if event.pattern_type:
-            patterns.add(event.pattern_type.value)
-        total_boost += event.confidence_boost
-        invariants_added += event.new_invariants_added
-        invariants_validated += event.invariants_validated
-
-    return {
-        "function_id": function_id,
-        "total_events": len(events),
-        "patterns_detected": list(patterns),
-        "total_confidence_boost": total_boost,
-        "invariants_added": invariants_added,
-        "invariants_validated": invariants_validated,
-        "recent_events": [e.to_dict() for e in events[:5]],
-    }
-
-
-def export_learning_report(
-    conn: duckdb.DuckDBPyConnection,
-    format: str = "json",
-) -> str:
-    """Export learning history as a report.
-
-    Args:
-        conn: DuckDB connection.
-        format: Export format ("json" or "markdown").
-
-    Returns:
-        Report as string.
-    """
-    import json
-
-    stats = get_learning_stats(conn)
-    events = get_learning_history(conn, limit=1000)
-
-    if format == "json":
-        return json.dumps({
-            "stats": stats,
-            "events": [e.to_dict() for e in events],
-        }, indent=2, default=str)
-
-    # Markdown format
-    lines = [
-        "# DrSpec Learning Report",
-        "",
-        "## Summary",
-        "",
-        f"- **Total learning events:** {stats['total_events']}",
-        f"- **Unique commits analyzed:** {stats['unique_commits']}",
-        f"- **Functions affected:** {stats['unique_functions']}",
-        f"- **Contracts modified:** {stats['contracts_modified']}",
-        f"- **Invariants added:** {stats['total_invariants_added']}",
-        f"- **Invariants validated:** {stats['total_invariants_validated']}",
-        f"- **Average confidence boost:** {stats['avg_confidence_boost']:.2%}",
-        "",
-        "## Pattern Distribution",
-        "",
-    ]
-
-    for pattern, count in stats["pattern_distribution"].items():
-        lines.append(f"- {pattern}: {count}")
-
-    lines.extend([
-        "",
-        "## Recent Activity",
-        "",
-    ])
-
-    for day in stats["recent_activity"][:7]:
-        lines.append(f"- {day['date']}: {day['events']} events")
-
-    return "\n".join(lines)
