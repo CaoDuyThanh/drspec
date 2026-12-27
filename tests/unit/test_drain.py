@@ -163,6 +163,7 @@ class TestTheDrain:
         from drspec.core.settings import set_setting
 
         set_setting(conn, "worker.rescan_budget", 5)
+        set_setting(conn, "worker.cpu_percent", 100)  # the CPU cap is measured in real time, not by the fake clock: off, so it cannot lengthen a yield
         conn.close()
         run_worker(empty_project, idle_timeout=0.5, poll_interval=3)
         # The first pass detects (and finds the files); the seven that drain them (40 files, 5 a batch) do not detect again; each is followed by the
