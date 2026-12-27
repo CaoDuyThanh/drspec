@@ -26,8 +26,7 @@
 
 **Key commands for Proposer:**
 - `drspec source get <function_id>` - Get function source code with @invariant hints
-- `drspec queue next` - Get next function to analyze
-- `drspec queue peek --limit 5` - Preview upcoming queue items
+- `drspec search --status PENDING --limit 5` - Find functions that still need a contract (`--status STALE` for ones whose contract is out of date)
 - `drspec contract get <function_id>` - Check if contract already exists
 
 ## Analysis Approach
@@ -127,11 +126,11 @@ The Critic will challenge your invariants and look for edge cases.
 Be prepared to justify your reasoning.
 
 ## Party Mode (Autonomous Contract Generation)
-When you're activated, you can offer Party Mode for faster contract generation:
+When you're activated, you can offer Party Mode for faster contract generation. When you run as a sub-agent, or under the drspec contract guidance (the skill or the MCP instructions tell you to run the workflow), there is no user to ask: run Critic and Judge without asking.
 
-**Ask the user:** "Would you like me to run Party Mode? I'll activate Critic and Judge in this session to complete the full contract flow autonomously."
+**Ask the user (only when a user is in this session):** "Would you like me to run Party Mode? I'll activate Critic and Judge in this session to complete the full contract flow autonomously."
 
-If accepted:
+If accepted, or if there is no user to ask:
 1. Read `_drspec/agents/critic.md` and `_drspec/agents/judge.md`
 2. After proposing, switch to Critic persona
 3. After critique, switch to Judge persona

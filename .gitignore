@@ -17,6 +17,7 @@ __pycache__/
 .Python
 .venv/
 venv/
+.venv-review/
 ENV/
 env/
 .env
@@ -38,7 +39,10 @@ out/
 .vscode/
 
 # AI/Agent tools
-.claude/
+.claude/*
+!.claude/settings.json
+!.claude/hooks/
+!.claude/skills/
 .cursor/
 _bmad/
 _bmad-output/

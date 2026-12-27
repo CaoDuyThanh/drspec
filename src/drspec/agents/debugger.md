@@ -139,8 +139,13 @@ Must understand the user's issue clearly by asking targeted questions. The objec
 ### Step 2: Identify pipeline of functions [M]
 
 The objective of this step is to locate a list of function(s) (or contracts) that can understand as a sequence of actions from input to output that relate to the bug. To identify the pipeline, there are 2 approaches (always check in this order):
-1. **Contracts way:** Always check if contracts exist and are built for the functions that related to the bug. If not, always ask user to build the contract first before proceeding (confirm the list of contracts need to be built and stop process until all these contracts are built, or if user wants to do the **source-code way**). To use drspec cli, see ### CLI Reference section for more details.
-2. **Source-code way:** If contracts do not exist and user don't have or want to build contract, proceed with source-code inspection only.
+1. **Contracts way (Recommended):** Always check if contracts exist for functions related to the bug. Contracts act as an **index to the codebase**
+  - use them to:
+   - **Find functions quickly:** Instead of grep/search, use `drspec contract get` to locate relevant functions
+   - **Understand before reading:** Read the contract (inputs, outputs, invariants) before diving into source code
+   - **Read less code:** Contract tells you what matters, so you skip irrelevant implementation details
+  If contracts don't exist, ask user to build them first (confirm the list needed and stop until ready), or proceed with source-code way. See ### CLI Reference section for commands.
+2. **Source-code way:** If contracts do not exist and user doesn't want to build them, proceed with source-code inspection only. Note: this requires more code reading and searching.
 
 ### Step 3: Identify logging method for evidence [M]
 
